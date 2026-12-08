@@ -1268,7 +1268,11 @@ static int CmpRows(const void *a, const void *b)
     const Row *x = &g_sortRows->r[*(const int *)a];
     const Row *y = &g_sortRows->r[*(const int *)b];
     if (x->on != y->on) return x->on ? -1 : 1;
-    if (x->kind != y->kind && g_sortRows == &g_rows[1]) return x->kind - y->kind;
+    if (g_sortRows == &g_rows[1]) {
+        /* 标签二：可以更改的在前，【谨慎】其次，【不可更改】最后 */
+        if (x->lock != y->lock) return x->lock - y->lock;
+        if (x->kind != y->kind) return x->kind - y->kind;
+    }
     return lstrcmpiW(x->name, y->name);
 }
 
