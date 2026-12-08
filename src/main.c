@@ -1522,16 +1522,18 @@ static void Layout(void)
     sh = sr.bottom - sr.top;
     GetClientRect(g_hwnd, &rc);
     rc.bottom -= sh;
-    MoveWindow(g_tab, m, m, rc.right - 2 * m, rc.bottom - 2 * m, TRUE);
-    SetRect(&d, m, m, rc.right - m, rc.bottom - m);
+    /* 顶部工具行：搜索框、刷新按钮、提示文字 */
+    MoveWindow(g_search, m, m, S(260), eh, TRUE);
+    MoveWindow(g_refresh, m + S(268), m, S(90), eh, TRUE);
+    MoveWindow(g_hint, m + S(372), m + S(6), rc.right - m - (m + S(372)), eh - S(6), TRUE);
+    top = m + eh + S(8);
+    /* 标签页和列表 */
+    MoveWindow(g_tab, m, top, rc.right - 2 * m, rc.bottom - top - m, TRUE);
+    SetRect(&d, m, top, rc.right - m, rc.bottom - m);
     TabCtrl_AdjustRect(g_tab, FALSE, &d);
     d.left += p; d.top += p; d.right -= p; d.bottom -= p;
-    MoveWindow(g_search, d.left, d.top, S(260), eh, TRUE);
-    MoveWindow(g_refresh, d.left + S(268), d.top, S(90), eh, TRUE);
-    MoveWindow(g_hint, d.left + S(372), d.top + S(6), d.right - d.left - S(372), eh - S(6), TRUE);
-    top = d.top + eh + S(8);
-    MoveWindow(g_lv[0], d.left, top, d.right - d.left, d.bottom - top, TRUE);
-    MoveWindow(g_lv[1], d.left, top, d.right - d.left, d.bottom - top, TRUE);
+    MoveWindow(g_lv[0], d.left, d.top, d.right - d.left, d.bottom - d.top, TRUE);
+    MoveWindow(g_lv[1], d.left, d.top, d.right - d.left, d.bottom - d.top, TRUE);
 }
 
 static HWND MakeListView(int id, const WCHAR **cols, const int *w)
@@ -1591,6 +1593,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         g_lv[1] = MakeListView(IDC_LV1, COLS1, W1);
         g_status = CreateWindowExW(0, STATUSCLASSNAMEW, L"", WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP,
                                    0, 0, 0, 0, hwnd, (HMENU)IDC_STATUS, g_inst, NULL);
+        /* 后创建的子窗口在下层；把标签页控件压到最底层，否则它会盖住列表 */
+        SetWindowPos(g_tab, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         MakeFont();
         return 0;
     }
@@ -1623,9 +1627,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_CTLCOLORSTATIC:
         if ((HWND)lp == g_hint) {
             HDC dc = (HDC)wp;
-            SetBkColor(dc, GetSysColor(COLOR_WINDOW));
+            SetBkColor(dc, GetSysColor(COLOR_BTNFACE));
             SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
-            return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
+            return (LRESULT)GetSysColorBrush(COLOR_BTNFACE);
         }
         break;
     case WM_COMMAND:
