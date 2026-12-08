@@ -47,7 +47,7 @@
 build.bat
 ```
 
-每次推送到 GitHub 时，GitHub Actions 也会自动编译，exe 在 Actions 运行结果的 Artifacts 里；推送 `v*` 标签时会自动发布到 Releases。
+每次推送到 GitHub 时，GitHub Actions 都会自动编译检查；推送 `v*` 标签（例如 `v1.0.1`）时会把编译好的 exe 自动发布到 Releases。
 
 ## 说明
 
