@@ -1,3 +1,5 @@
+<img src="docs/icon.png" width="96" align="right">
+
 # 软件与进程开机启动控制软件
 
 一个在 Windows 11 上管理开机启动的小工具。用 C 语言直接调用 Windows 原生接口（Win32 API）编写：不需要安装 .NET 或其他运行库，单个 exe 文件，运行时只占几 MB 内存。
