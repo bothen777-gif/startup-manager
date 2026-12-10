@@ -811,7 +811,7 @@ static void LoadServices(Rows *rs, DWORD **pids, int *npids)
         SC_HANDLE h;
         QUERY_SERVICE_CONFIGW *qc = NULL;
         WCHAR *desc = NULL;
-        BOOL delayed = FALSE, running, isSys, userInst;
+        BOOL delayed = FALSE, running, isSys, userInst, prot = FALSE;
         DWORD start = SERVICE_DEMAND_START;
         WCHAR *bin = NULL, *text;
         Row *r;
@@ -858,9 +858,22 @@ static void LoadServices(Rows *rs, DWORD **pids, int *npids)
         r->aux = running;
         r->c3 = SvcStatus(running, start, delayed);
         r->path = bin ? bin : Dup(L"");
+        /* 先试一下能不能修改：受保护的服务（比如应用商店应用自带的服务）管理员也改不了 */
+        {
+            SC_HANDLE hc = OpenServiceW(scm, es[i].lpServiceName, SERVICE_CHANGE_CONFIG);
+            if (hc) CloseServiceHandle(hc);
+            else if (GetLastError() == ERROR_ACCESS_DENIED) prot = TRUE;
+        }
         if (userInst) {
             r->lock = 2;
             text = Fmt(L"按登录用户自动创建的服务实例，不能单独更改。%ls", desc ? desc : L"");
+        } else if (prot && bin && ContainsI(bin, L"\\WindowsApps\\")) {
+            r->lock = 2;
+            text = Fmt(L"应用商店应用自带的服务，受 Windows 保护，管理员也不能修改它的启动方式；只有卸载这个应用才能去掉它。%ls",
+                       desc ? desc : L"");
+        } else if (prot) {
+            r->lock = 2;
+            text = Fmt(L"受 Windows 保护的服务，管理员也不能修改它的启动方式。%ls", desc ? desc : L"");
         } else if (IsCritSvc(es[i].lpServiceName)) {
             r->lock = 2;
             text = Fmt(L"系统关键服务，%ls。%ls", r->on ? L"必须开机启动，不能取消" : L"由系统按需启动，请保持默认",
