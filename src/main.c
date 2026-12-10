@@ -27,6 +27,7 @@
 #include <uxtheme.h>
 #include <tlhelp32.h>
 #include <taskschd.h>
+#include <appmodel.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1177,6 +1178,7 @@ typedef struct {
     BOOL win;
     WCHAR name[MAX_PATH];
     WCHAR path[MAX_PATH];
+    WCHAR pkg[MAX_PATH];   /* 应用商店应用：所属安装包的文件夹（比如 Claude 的后台任务进程） */
 } PInfo;
 
 static WCHAR g_roots[24][MAX_PATH];
@@ -1269,6 +1271,16 @@ static int Snap(PInfo **out)
                 DWORD sz = MAX_PATH;
                 FILETIME c, e, k, u;
                 if (!QueryFullProcessImageNameW(h, 0, p[n].path, &sz)) p[n].path[0] = 0;
+                {
+                    /* 有些进程是 Windows 的宿主程序（在 C:\Windows 里），但属于某个应用商店应用 */
+                    WCHAR full[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
+                    UINT32 fl = PACKAGE_FULL_NAME_MAX_LENGTH + 1, pl = MAX_PATH;
+                    if (GetPackageFullName(h, &fl, full) == ERROR_SUCCESS &&
+                        GetPackagePathByFullName(full, &pl, p[n].pkg) == ERROR_SUCCESS)
+                        PathRemoveBackslashW(p[n].pkg);
+                    else
+                        p[n].pkg[0] = 0;
+                }
                 if (GetProcessTimes(h, &c, &e, &k, &u))
                     p[n].ct = ((ULONGLONG)c.dwHighDateTime << 32) | c.dwLowDateTime;
                 CloseHandle(h);
@@ -1324,8 +1336,9 @@ static BOOL Killable(const PInfo *p, const DWORD *svc, int nsvc)
     (void)svc;
     (void)nsvc;
     if (p->pid <= 4 || p->pid == GetCurrentProcessId() || !p->path[0]) return FALSE;
-    if (IsUnder(p->path, g_windir)) return FALSE;
     if (g_selfExe[0] && !_wcsicmp(p->path, g_selfExe)) return FALSE;
+    /* C:\Windows 里的程序：只有属于某个（非 Windows 自带的）应用商店应用时才算这个软件的进程 */
+    if (IsUnder(p->path, g_windir)) return p->pkg[0] && !IsUnder(p->pkg, g_windir);
     return TRUE;
 }
 
@@ -1457,9 +1470,14 @@ static void DeleteRule(const WCHAR *dir)
     }
 }
 
+static BOOL InDir(const PInfo *p, const WCHAR *dir)
+{
+    return IsUnder(p->path, dir) || (p->pkg[0] && IsUnder(p->pkg, dir));
+}
+
 static BOOL IsMainProc(const Rule *r, const PInfo *p)
 {
-    return !_wcsicmp(p->name, r->mainExe) && IsUnder(p->path, r->dir);
+    return !_wcsicmp(p->name, r->mainExe) && InDir(p, r->dir);
 }
 
 static BOOL RuleMainRunning(const Rule *r, const PInfo *P, int n)
@@ -1526,7 +1544,7 @@ static void RuleTrack(Rule *r, const PInfo *P, int n)
 static BOOL RuleHit(const Rule *r, const PInfo *p)
 {
     int j;
-    if (IsUnder(p->path, r->dir)) return TRUE;
+    if (InDir(p, r->dir)) return TRUE;
     for (j = 0; j < r->nt; j++)
         if (r->tpid[j] == p->pid && r->tct[j] == p->ct) return TRUE;
     return FALSE;
@@ -1769,11 +1787,15 @@ static void BuildGroups(void)
         gi[i] = -1;
         if (!Killable(&P[i], svc, ns)) continue;
         for (j = 0; j < g_nrules; j++) {
-            if (IsUnder(P[i].path, g_rules[j].dir)) {
+            if (InDir(&P[i], g_rules[j].dir)) {
                 lstrcpynW(dir, g_rules[j].dir, MAX_PATH);
                 lstrcpynW(name, g_rules[j].name, 260);
                 break;
             }
+        }
+        if (!dir[0] && P[i].pkg[0]) {
+            lstrcpynW(dir, P[i].pkg, MAX_PATH);
+            lstrcpynW(name, PathFindFileNameW(P[i].pkg), 260);
         }
         if (!dir[0]) {
             size_t best = 0;
