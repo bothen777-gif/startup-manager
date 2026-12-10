@@ -104,7 +104,8 @@ typedef struct {
     int st;       /* g_st 中的启动项序号，-1 表示没有 */
     BOOL on;      /* 是否开机启动 */
     int lock;     /* 0 可改，1 谨慎（取消时确认），2 不可更改 */
-    int aux;      /* 服务：是否运行中；任务：触发器 1=开机 2=登录 */
+    int aux;      /* 服务：是否运行中；任务：触发器 1=开机 2=登录；软件组：进程数 */
+    int grp;      /* 标签三：2 = 没有窗口只在后台运行，3 = 有窗口 */
 } Row;
 
 typedef struct { Row *r; int n, cap; } Rows;
@@ -1178,7 +1179,7 @@ typedef struct {
     WCHAR path[MAX_PATH];
 } PInfo;
 
-static WCHAR g_roots[16][MAX_PATH];
+static WCHAR g_roots[24][MAX_PATH];
 static int g_nroots;
 static NOTIFYICONDATAW g_nid;
 
@@ -1188,10 +1189,10 @@ static void InitRoots(void)
         L"%ProgramFiles%", L"%ProgramFiles(x86)%", L"%ProgramData%", L"%LOCALAPPDATA%", L"%APPDATA%",
         L"%LOCALAPPDATA%\\Programs", L"%USERPROFILE%", L"%CommonProgramFiles%", L"%CommonProgramFiles(x86)%",
         L"%USERPROFILE%\\Desktop", L"%USERPROFILE%\\Downloads", L"%USERPROFILE%\\Documents", L"%PUBLIC%",
-        L"%LOCALAPPDATA%\\Temp", L"%SystemDrive%\\Users"};
+        L"%LOCALAPPDATA%\\Temp", L"%SystemDrive%\\Users", L"%ProgramFiles%\\WindowsApps"};
     size_t i;
     g_nroots = 0;
-    for (i = 0; i < sizeof(ev) / sizeof(ev[0]) && g_nroots < 16; i++) {
+    for (i = 0; i < sizeof(ev) / sizeof(ev[0]) && g_nroots < 24; i++) {
         WCHAR t[MAX_PATH];
         ExpandEnvironmentStringsW(ev[i], t, MAX_PATH);
         if (wcschr(t, L'%')) continue;
@@ -1316,17 +1317,58 @@ static BOOL CALLBACK WinEnum(HWND h, LPARAM lp)
     return TRUE;
 }
 
-/* 允许结束的进程：不是系统进程、不是服务、不是本程序 */
+/* 允许结束的进程：除了 Windows 自身（C:\Windows 里的程序）和本程序，全部可以。
+   服务和应用商店应用也包括在内。 */
 static BOOL Killable(const PInfo *p, const DWORD *svc, int nsvc)
 {
-    int i;
+    (void)svc;
+    (void)nsvc;
     if (p->pid <= 4 || p->pid == GetCurrentProcessId() || !p->path[0]) return FALSE;
     if (IsUnder(p->path, g_windir)) return FALSE;
-    if (ContainsI(p->path, L"\\WindowsApps\\") || ContainsI(p->path, L"\\SystemApps\\")) return FALSE;
     if (g_selfExe[0] && !_wcsicmp(p->path, g_selfExe)) return FALSE;
-    for (i = 0; i < nsvc; i++)
-        if (svc[i] == p->pid) return FALSE;
     return TRUE;
+}
+
+static BOOL IsSvcPid(DWORD pid, const DWORD *svc, int nsvc)
+{
+    int i;
+    for (i = 0; i < nsvc; i++)
+        if (svc[i] == pid) return TRUE;
+    return FALSE;
+}
+
+/* 先正常停止这个进程里运行的服务，等它退出；成功返回 TRUE */
+static BOOL StopSvcsInPid(DWORD pid)
+{
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_ENUMERATE_SERVICE | SC_MANAGER_CONNECT);
+    DWORD need = 0, cnt = 0, res = 0, i;
+    BYTE *b;
+    HANDLE h;
+    BOOL gone = FALSE;
+    if (!scm) return FALSE;
+    EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_ACTIVE, NULL, 0, &need, &cnt, &res, NULL);
+    b = (BYTE *)malloc(need + 4096);
+    res = 0;
+    if (b && EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_ACTIVE, b, need + 4096, &need, &cnt, &res, NULL)) {
+        ENUM_SERVICE_STATUS_PROCESSW *es = (ENUM_SERVICE_STATUS_PROCESSW *)b;
+        for (i = 0; i < cnt; i++) {
+            SC_HANDLE s;
+            SERVICE_STATUS ss;
+            if (es[i].ServiceStatusProcess.dwProcessId != pid) continue;
+            s = OpenServiceW(scm, es[i].lpServiceName, SERVICE_STOP);
+            if (s) {
+                ControlService(s, SERVICE_CONTROL_STOP, &ss);
+                CloseServiceHandle(s);
+            }
+        }
+    }
+    free(b);
+    CloseServiceHandle(scm);
+    h = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (!h) return TRUE;
+    gone = WaitForSingleObject(h, 4000) == WAIT_OBJECT_0;
+    CloseHandle(h);
+    return gone;
 }
 
 static Rule *RuleFind(const WCHAR *dir)
@@ -1508,19 +1550,24 @@ static int RuleClean(Rule *r, const PInfo *P, int n, WCHAR *names, int cch)
     names[0] = 0;
     for (i = 0; i < n; i++) {
         HANDLE h;
+        BOOL done = FALSE;
         if (!RuleHit(r, &P[i]) || !Killable(&P[i], svc, ns)) continue;
-        h = OpenProcess(PROCESS_TERMINATE, FALSE, P[i].pid);
-        if (!h) continue;
-        if (TerminateProcess(h, 1)) {
-            WCHAR item[MAX_PATH + 4];
+        /* 服务：先正常停止，停不下来再强制结束 */
+        if (IsSvcPid(P[i].pid, svc, ns)) done = StopSvcsInPid(P[i].pid);
+        if (!done) {
+            h = OpenProcess(PROCESS_TERMINATE, FALSE, P[i].pid);
+            if (h) {
+                done = TerminateProcess(h, 1);
+                CloseHandle(h);
+            }
+        }
+        if (done) {
             killed++;
-            swprintf_s(item, MAX_PATH + 4, L"、%ls、", P[i].name);
-            if (!ContainsI(names, item + 1) && wcslen(names) + wcslen(P[i].name) + 2 < (size_t)cch) {
+            if (!ContainsI(names, P[i].name) && wcslen(names) + wcslen(P[i].name) + 2 < (size_t)cch) {
                 if (names[0]) wcscat_s(names, cch, L"、");
                 wcscat_s(names, cch, P[i].name);
             }
         }
-        CloseHandle(h);
     }
     free(svc);
     r->nt = 0;
@@ -1686,8 +1733,11 @@ typedef struct { WCHAR dir[MAX_PATH]; WCHAR name[260]; int alive; } Grp;
 
 static WCHAR *GroupNote(const Row *r)
 {
-    return r->on ? Fmt(L"已开启：%ls 退出后，自动结束这个软件文件夹里的其余进程，以及它启动过的子进程。", r->c2)
-                 : Fmt(L"勾选后：%ls 退出时，会自动结束这个软件留在后台的其余进程。", r->c2);
+    if (r->on)
+        return Fmt(L"已开启：%ls 退出后，自动结束这个软件文件夹里的其余进程（包括服务），以及它启动过的子进程。", r->c2);
+    if (r->grp == 2)
+        return Dup(L"这个软件没有窗口，只有进程在后台运行，可能是软件退出后留下的。勾选后选择它的主程序，可以马上结束这些进程，以后也会自动清理。");
+    return Fmt(L"勾选后：%ls 退出时，会自动结束这个软件留在后台的其余进程。", r->c2);
 }
 
 static void BuildGroups(void)
@@ -1791,7 +1841,8 @@ static void BuildGroups(void)
     /* 3. 生成列表 */
     for (j = 0; j < ng; j++) {
         WCHAR exes[1024] = L"|", sum[400] = L"", mainExe[MAX_PATH] = L"";
-        int cnt = 0, bestScore = -1;
+        int cnt = 0, bestScore = -1, nsv = 0;
+        BOOL anyWin = FALSE;
         Rule *ru;
         Row *r;
         if (!G[j].alive) continue;
@@ -1800,6 +1851,8 @@ static void BuildGroups(void)
             int root = 1, k, sc;
             if (gi[i] != j) continue;
             cnt++;
+            if (P[i].win) anyWin = TRUE;
+            if (IsSvcPid(P[i].pid, svc, ns)) nsv++;
             swprintf_s(tag, MAX_PATH + 2, L"|%ls|", P[i].name);
             if (!ContainsI(exes, tag) && wcslen(exes) + wcslen(P[i].name) + 2 < 1024) {
                 wcscat_s(exes, 1024, P[i].name);
@@ -1838,9 +1891,12 @@ static void BuildGroups(void)
         r->dir = Dup(exes);
         r->aux = cnt;
         r->on = ru != NULL;
+        r->grp = anyWin ? 3 : 2;
         r->c2 = Dup(ru ? ru->mainExe : mainExe);
-        r->c3 = Fmt(L"%d 个：%ls", cnt, sum);
+        r->c3 = nsv ? Fmt(L"%d 个（含 %d 个服务）：%ls", cnt, nsv, sum) : Fmt(L"%d 个：%ls", cnt, sum);
         r->note = GroupNote(r);
+        /* 应用商店应用的文件夹名带版本号，只显示前面的包名 */
+        if (ContainsI(G[j].dir, L"\\WindowsApps\\") && wcschr(r->name, L'_')) *wcschr(r->name, L'_') = 0;
     }
 
     /* 4. 已开启、但现在没有运行的软件 */
@@ -1858,6 +1914,7 @@ static void BuildGroups(void)
         r->path = Dup(g_rules[j].dir);
         r->dir = Dup(L"|");
         r->on = TRUE;
+        r->grp = 3;
         r->c2 = Dup(g_rules[j].mainExe);
         r->c3 = Dup(L"未运行");
         r->note = GroupNote(r);
@@ -1868,6 +1925,8 @@ static void BuildGroups(void)
     free(svc);
     FreeRows(&apps);
 }
+
+static BOOL Browse(const WCHAR *name, const WCHAR *dir, WCHAR *out);
 
 /* 勾选时选择主程序 */
 static BOOL PickMain(Row *r, WCHAR *out)
@@ -1884,21 +1943,40 @@ static BOOL PickMain(Row *r, WCHAR *out)
         lstrcpynW(names[cnt++], tok, MAX_PATH);
         tok = wcstok_s(NULL, L"|", &ctx);
     }
-    if (cnt <= 1) {
-        if (cnt == 1) lstrcpynW(out, names[0], MAX_PATH);
-        return out[0] != 0;
+    /* 有窗口、只有一个程序时，不用选 */
+    if (cnt == 1 && r->grp != 2) {
+        lstrcpynW(out, names[0], MAX_PATH);
+        return TRUE;
     }
     m = CreatePopupMenu();
-    AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"请选择主程序（它退出时，结束其余进程）：");
+    AppendMenuW(m, MF_STRING | MF_GRAYED, 0,
+                r->grp == 2 ? L"这个软件的窗口已经关了。请选择它的主程序（平时打开的那个）："
+                            : L"请选择主程序（它退出时，结束其余进程）：");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     for (i = 0; i < cnt; i++) {
         AppendMenuW(m, MF_STRING, 100 + i, names[i]);
-        if (!_wcsicmp(names[i], out)) SetMenuDefaultItem(m, 100 + i, FALSE);
+        if (r->grp != 2 && !_wcsicmp(names[i], out)) SetMenuDefaultItem(m, 100 + i, FALSE);
     }
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m, MF_STRING, 99, L"浏览，选择其他程序…");
     GetCursorPos(&pt);
     SetForegroundWindow(g_hwnd);
     cmd = (int)TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_hwnd, NULL);
     DestroyMenu(m);
+    if (cmd == 99) {
+        WCHAR pick[MAX_PATH], dir[MAX_PATH];
+        DWORD a;
+        lstrcpynW(dir, r->key ? r->key : L"", MAX_PATH);
+        a = GetFileAttributesW(dir);
+        if (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY)) PathRemoveFileSpecW(dir);
+        if (!Browse(r->name, dir, pick)) return FALSE;
+        if (!IsUnder(pick, r->key)) {
+            MessageBoxW(g_hwnd, L"请选择这个软件文件夹里的程序。", APP_TITLE, MB_OK | MB_ICONINFORMATION);
+            return FALSE;
+        }
+        lstrcpynW(out, PathFindFileNameW(pick), MAX_PATH);
+        return TRUE;
+    }
     if (cmd < 100 || cmd >= 100 + cnt) return FALSE;
     lstrcpynW(out, names[cmd - 100], MAX_PATH);
     return TRUE;
@@ -2094,6 +2172,7 @@ static int CmpRows(const void *a, const void *b)
     const Row *x = &g_sortRows->r[*(const int *)a];
     const Row *y = &g_sortRows->r[*(const int *)b];
     if (x->on != y->on) return x->on ? -1 : 1;
+    if (g_sortRows == &g_rows[2] && !x->on && x->grp != y->grp) return x->grp - y->grp;
     if (g_sortRows == &g_rows[1]) {
         /* 标签二：可以更改的在前，【谨慎】其次，【不可更改】最后 */
         if (x->lock != y->lock) return x->lock - y->lock;
@@ -2132,22 +2211,37 @@ static void SetGroupTitle(HWND lv, int id, const WCHAR *t)
     ListView_SetGroupInfo(lv, id, &g);
 }
 
+static int GroupId(int t, const Row *r)
+{
+    if (r->on) return 1;
+    return t == 2 ? (r->grp == 2 ? 2 : 3) : 2;
+}
+
 static void UpdateGroups(int t)
 {
     HWND lv = g_lv[t];
-    int n = ListView_GetItemCount(lv), i, on = 0;
-    WCHAR b[100];
+    int n = ListView_GetItemCount(lv), i, cnt[4] = {0};
+    WCHAR b[160];
     for (i = 0; i < n; i++) {
         LVITEMW it;
         memset(&it, 0, sizeof(it));
         it.mask = LVIF_PARAM;
         it.iItem = i;
-        if (ListView_GetItem(lv, &it) && g_rows[t].r[it.lParam].on) on++;
+        if (ListView_GetItem(lv, &it)) cnt[GroupId(t, &g_rows[t].r[it.lParam])]++;
     }
-    swprintf_s(b, 100, t == 2 ? L"已开启退出清理（%d）" : L"开机启动（%d）", on);
-    SetGroupTitle(lv, 1, b);
-    swprintf_s(b, 100, t == 2 ? L"未开启（%d）" : L"开机不启动（%d）", n - on);
-    SetGroupTitle(lv, 2, b);
+    if (t == 2) {
+        swprintf_s(b, 160, L"已开启退出清理（%d）", cnt[1]);
+        SetGroupTitle(lv, 1, b);
+        swprintf_s(b, 160, L"没有窗口、只在后台运行 —— 可能是软件退出后留下的残留进程（%d）", cnt[2]);
+        SetGroupTitle(lv, 2, b);
+        swprintf_s(b, 160, L"正在运行、有窗口（%d）", cnt[3]);
+        SetGroupTitle(lv, 3, b);
+    } else {
+        swprintf_s(b, 160, L"开机启动（%d）", cnt[1]);
+        SetGroupTitle(lv, 1, b);
+        swprintf_s(b, 160, L"开机不启动（%d）", cnt[2]);
+        SetGroupTitle(lv, 2, b);
+    }
 }
 
 static void UpdateStatus(void)
@@ -2166,8 +2260,13 @@ static void UpdateStatus(void)
         swprintf_s(b, 600, L"共 %d 项（服务 %d，启动项 %d，计划任务 %d，进程 %d）：开机启动 %d 项。标有【不可更改】的是系统必需项目。双击一行可查看详情。",
                    rs->n, k[K_SERVICE], k[K_STARTUP], k[K_TASK], k[K_PROCESS], on);
     else
-        swprintf_s(b, 600, L"共 %d 个软件，已开启退出清理 %d 个。%ls系统进程和系统服务不会被结束。",
-                   rs->n, on, g_nrules ? L"关闭窗口后程序会在托盘里继续监视。" : L"");
+    {
+        int bgOnly = 0;
+        for (i = 0; i < rs->n; i++)
+            if (!rs->r[i].on && rs->r[i].grp == 2) bgOnly++;
+        swprintf_s(b, 600, L"共 %d 个软件：已开启退出清理 %d 个，没有窗口只在后台运行 %d 个。%lsWindows 自身的核心进程不会被结束。",
+                   rs->n, on, bgOnly, g_nrules ? L"关闭窗口后程序会在托盘里继续监视。" : L"");
+    }
     SendMessageW(g_status, SB_SETTEXTW, 0, (LPARAM)b);
 }
 
@@ -2199,7 +2298,7 @@ static void Populate(int t)
         it.iItem = i;
         it.pszText = (LPWSTR)Col(t, r, 0);
         it.lParam = idx[i];
-        it.iGroupId = r->on ? 1 : 2;
+        it.iGroupId = GroupId(t, r);
         pos = ListView_InsertItem(lv, &it);
         if (pos < 0) continue;
         for (c = 1; c < 5; c++) ListView_SetItemText(lv, pos, c, (LPWSTR)Col(t, r, c));
@@ -2241,7 +2340,7 @@ static void SwitchTab(int t)
     ShowWindow(g_bg, t == 2 ? SW_SHOW : SW_HIDE);
     SetWindowTextW(g_hint, t == 0 ? L"勾选 = 开机启动，取消勾选 = 开机不启动。开机启动的软件排在前面。"
                          : t == 1 ? L"包括系统服务、启动项、开机/登录时运行的计划任务和正在运行的进程。请先看“说明”列。"
-                         : L"勾选一个软件后，它的主程序退出时，会自动结束它留在后台的其余进程。");
+                         : L"“没有窗口、只在后台运行”一组就是可能有残留进程的软件。勾选后会结束残留进程，以后自动清理。");
     Layout();
     if (!g_loaded[t] || g_dirty[t]) Load(t);
     Populate(t);
@@ -2291,7 +2390,7 @@ static void OnToggle(int t, int i)
     memset(&it, 0, sizeof(it));
     it.mask = LVIF_GROUPID;
     it.iItem = i;
-    it.iGroupId = want ? 1 : 2;
+    it.iGroupId = GroupId(t, r);
     ListView_SetItem(lv, &it);
     for (c = 0; c < 5; c++) ListView_SetItemText(lv, i, c, (LPWSTR)Col(t, r, c));
     UpdateGroups(t);
@@ -2410,7 +2509,7 @@ static void Layout(void)
         MoveWindow(g_lv[u], d.left, d.top, d.right - d.left, d.bottom - d.top, TRUE);
 }
 
-static HWND MakeListView(int id, const WCHAR **cols, const int *w, const WCHAR *g1, const WCHAR *g2)
+static HWND MakeListView(int id, const WCHAR **cols, const int *w, const WCHAR *g1, const WCHAR *g2, const WCHAR *g3)
 {
     HWND lv = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
                               WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS | LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL,
@@ -2428,11 +2527,11 @@ static HWND MakeListView(int id, const WCHAR **cols, const int *w, const WCHAR *
         ListView_InsertColumn(lv, i, &c);
     }
     ListView_EnableGroupView(lv, TRUE);
-    for (i = 1; i <= 2; i++) {
+    for (i = 1; i <= (g3 ? 3 : 2); i++) {
         memset(&g, 0, sizeof(g));
         g.cbSize = sizeof(g);
         g.mask = LVGF_HEADER | LVGF_GROUPID | LVGF_STATE;
-        g.pszHeader = (LPWSTR)(i == 1 ? g1 : g2);
+        g.pszHeader = (LPWSTR)(i == 1 ? g1 : i == 2 ? g2 : g3);
         g.iGroupId = i;
         g.stateMask = LVGS_COLLAPSIBLE;
         g.state = LVGS_COLLAPSIBLE;
@@ -2486,9 +2585,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         g_bg = CreateWindowExW(0, L"BUTTON", L"开机后自动在后台运行（退出清理需要）",
                                WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
                                0, 0, 0, 0, hwnd, (HMENU)IDC_BG, g_inst, NULL);
-        g_lv[0] = MakeListView(IDC_LV0, COLS0, W0, L"开机启动", L"开机不启动");
-        g_lv[1] = MakeListView(IDC_LV1, COLS1, W1, L"开机启动", L"开机不启动");
-        g_lv[2] = MakeListView(IDC_LV2, COLS2, W2, L"已开启退出清理", L"未开启");
+        g_lv[0] = MakeListView(IDC_LV0, COLS0, W0, L"开机启动", L"开机不启动", NULL);
+        g_lv[1] = MakeListView(IDC_LV1, COLS1, W1, L"开机启动", L"开机不启动", NULL);
+        g_lv[2] = MakeListView(IDC_LV2, COLS2, W2, L"已开启退出清理", L"没有窗口、只在后台运行", L"正在运行、有窗口");
         g_status = CreateWindowExW(0, STATUSCLASSNAMEW, L"", WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP,
                                    0, 0, 0, 0, hwnd, (HMENU)IDC_STATUS, g_inst, NULL);
         /* 后创建的子窗口在下层；把标签页控件压到最底层，否则它会盖住列表 */
