@@ -62,8 +62,14 @@ static const GUID MY_IID_IExecAction     = {0x4c3d624d, 0xfd6b, 0x49a3, {0xb9, 0
 #define IDC_REFRESH 104
 #define IDC_STATUS  105
 #define IDC_HINT    106
+#define IDC_LV2     107
+#define IDC_BG      108
+#define IDT_POLL    1
 #define WM_APP_TOGGLE (WM_APP + 1)
 #define WM_APP_LOAD   (WM_APP + 2)
+#define WM_APP_TRAY   (WM_APP + 3)
+#define WM_APP_SHOW   (WM_APP + 4)
+#define NTABS 3
 
 /* ------------------------------------------------------------------ */
 /* 注册表位置                                                          */
@@ -84,7 +90,7 @@ typedef struct {
     BOOL on;
 } Startup;
 
-enum { K_APP = 0, K_STARTUP, K_SERVICE, K_TASK, K_PROCESS };
+enum { K_APP = 0, K_STARTUP, K_SERVICE, K_TASK, K_PROCESS, K_GROUP };
 
 typedef struct {
     int kind;
@@ -106,15 +112,17 @@ typedef struct { Row *r; int n, cap; } Rows;
 typedef struct { const WCHAR *exe; const WCHAR *desc; int lock; int on; } ProcInfo;
 
 static HINSTANCE g_inst;
-static HWND g_hwnd, g_tab, g_lv[2], g_search, g_refresh, g_status, g_hint;
+static HWND g_hwnd, g_tab, g_lv[NTABS], g_search, g_refresh, g_status, g_hint, g_bg;
 static HFONT g_font;
 static int g_dpi = 96;
 static int g_cur = 0;
-static BOOL g_loaded[2], g_dirty[2];
+static BOOL g_loaded[NTABS], g_dirty[NTABS];
 static BOOL g_populating;
+static BOOL g_trayMode, g_uiLoaded, g_trayAdded, g_balloonShown;
+static UINT g_msgTaskbarCreated;
 static Startup *g_st;
 static int g_nst, g_cst;
-static Rows g_rows[2];
+static Rows g_rows[NTABS];
 static ITaskService *g_ts;
 static WCHAR g_windir[MAX_PATH], g_pf[MAX_PATH], g_pf86[MAX_PATH], g_selfExe[MAX_PATH];
 
@@ -1144,6 +1152,820 @@ static void BuildProcs(void)
 }
 
 /* ------------------------------------------------------------------ */
+/* 标签三：软件退出清理                                               */
+/* 勾选的软件，主程序退出后，自动结束它留下的其余进程                  */
+/* ------------------------------------------------------------------ */
+static const WCHAR *CLEAN_KEY = L"Software\\StartupManager\\ExitCleanup";
+static const WCHAR *BG_TASK_NAME = L"StartupManager_Background";
+
+typedef struct {
+    WCHAR *dir, *mainExe, *name;
+    BOOL running;               /* 上次检查时主程序是否在运行 */
+    DWORD pending;              /* 主程序退出的时刻，0 表示没有等待清理 */
+    DWORD *tpid;                /* 主程序启动过的子进程（PID + 创建时间） */
+    ULONGLONG *tct;
+    int nt, ct;
+} Rule;
+
+static Rule *g_rules;
+static int g_nrules, g_crules;
+
+typedef struct {
+    DWORD pid, ppid;
+    ULONGLONG ct;
+    BOOL win;
+    WCHAR name[MAX_PATH];
+    WCHAR path[MAX_PATH];
+} PInfo;
+
+static WCHAR g_roots[16][MAX_PATH];
+static int g_nroots;
+static NOTIFYICONDATAW g_nid;
+
+static void InitRoots(void)
+{
+    static const WCHAR *ev[] = {
+        L"%ProgramFiles%", L"%ProgramFiles(x86)%", L"%ProgramData%", L"%LOCALAPPDATA%", L"%APPDATA%",
+        L"%LOCALAPPDATA%\\Programs", L"%USERPROFILE%", L"%CommonProgramFiles%", L"%CommonProgramFiles(x86)%",
+        L"%USERPROFILE%\\Desktop", L"%USERPROFILE%\\Downloads", L"%USERPROFILE%\\Documents", L"%PUBLIC%",
+        L"%LOCALAPPDATA%\\Temp", L"%SystemDrive%\\Users"};
+    size_t i;
+    g_nroots = 0;
+    for (i = 0; i < sizeof(ev) / sizeof(ev[0]) && g_nroots < 16; i++) {
+        WCHAR t[MAX_PATH];
+        ExpandEnvironmentStringsW(ev[i], t, MAX_PATH);
+        if (wcschr(t, L'%')) continue;
+        PathRemoveBackslashW(t);
+        lstrcpynW(g_roots[g_nroots++], t, MAX_PATH);
+    }
+}
+
+/* 是不是不能当作“软件文件夹”的公共目录 */
+static BOOL IsRootDir(const WCHAR *d)
+{
+    WCHAR t[MAX_PATH];
+    int i;
+    lstrcpynW(t, d, MAX_PATH);
+    PathRemoveBackslashW(t);
+    if (wcslen(t) <= 3 || PathIsRootW(t)) return TRUE;
+    if (IsUnder(t, g_windir)) return TRUE;
+    for (i = 0; i < g_nroots; i++)
+        if (!_wcsicmp(t, g_roots[i])) return TRUE;
+    return FALSE;
+}
+
+static BOOL GenericDirName(const WCHAR *n)
+{
+    static const WCHAR *g[] = {L"bin", L"bin64", L"bin32", L"x64", L"x86", L"amd64", L"win64", L"win32",
+                               L"app", L"application", L"current", L"program", L"resources", L"runtime", L"lib"};
+    size_t i;
+    if (iswdigit(n[0]) || !_wcsnicmp(n, L"app-", 4)) return TRUE;
+    for (i = 0; i < sizeof(g) / sizeof(g[0]); i++)
+        if (!_wcsicmp(n, g[i])) return TRUE;
+    return FALSE;
+}
+
+/* 没有安装信息时，按程序所在文件夹推断软件文件夹 */
+static void FallbackDir(const WCHAR *path, WCHAR *out)
+{
+    int i;
+    lstrcpynW(out, path, MAX_PATH);
+    PathRemoveFileSpecW(out);
+    for (i = 0; i < 4; i++) {
+        WCHAR parent[MAX_PATH];
+        lstrcpynW(parent, out, MAX_PATH);
+        if (!PathRemoveFileSpecW(parent) || IsRootDir(parent)) break;
+        if (!GenericDirName(PathFindFileNameW(out))) break;
+        lstrcpynW(out, parent, MAX_PATH);
+    }
+}
+
+static int Snap(PInfo **out)
+{
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    PInfo *p = NULL;
+    int n = 0, cap = 0;
+    PROCESSENTRY32W pe;
+    *out = NULL;
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            HANDLE h;
+            if (n == cap) {
+                int nc = cap ? cap * 2 : 256;
+                PInfo *q = (PInfo *)realloc(p, nc * sizeof(PInfo));
+                if (!q) break;
+                p = q;
+                cap = nc;
+            }
+            memset(&p[n], 0, sizeof(PInfo));
+            p[n].pid = pe.th32ProcessID;
+            p[n].ppid = pe.th32ParentProcessID;
+            lstrcpynW(p[n].name, pe.szExeFile, MAX_PATH);
+            h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+            if (h) {
+                DWORD sz = MAX_PATH;
+                FILETIME c, e, k, u;
+                if (!QueryFullProcessImageNameW(h, 0, p[n].path, &sz)) p[n].path[0] = 0;
+                if (GetProcessTimes(h, &c, &e, &k, &u))
+                    p[n].ct = ((ULONGLONG)c.dwHighDateTime << 32) | c.dwLowDateTime;
+                CloseHandle(h);
+            }
+            n++;
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    *out = p;
+    return n;
+}
+
+static int SvcPids(DWORD **out)
+{
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_ENUMERATE_SERVICE | SC_MANAGER_CONNECT);
+    DWORD need = 0, cnt = 0, res = 0, i;
+    BYTE *b;
+    int n = 0;
+    *out = NULL;
+    if (!scm) return 0;
+    EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_ACTIVE, NULL, 0, &need, &cnt, &res, NULL);
+    b = (BYTE *)malloc(need + 4096);
+    res = 0;
+    if (b && EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_ACTIVE, b, need + 4096, &need, &cnt, &res, NULL)) {
+        ENUM_SERVICE_STATUS_PROCESSW *es = (ENUM_SERVICE_STATUS_PROCESSW *)b;
+        *out = (DWORD *)malloc((cnt + 1) * sizeof(DWORD));
+        if (*out)
+            for (i = 0; i < cnt; i++)
+                if (es[i].ServiceStatusProcess.dwProcessId) (*out)[n++] = es[i].ServiceStatusProcess.dwProcessId;
+    }
+    free(b);
+    CloseServiceHandle(scm);
+    return n;
+}
+
+typedef struct { PInfo *p; int n; } WinCtx;
+static BOOL CALLBACK WinEnum(HWND h, LPARAM lp)
+{
+    WinCtx *c = (WinCtx *)lp;
+    DWORD pid = 0;
+    int i;
+    if (!IsWindowVisible(h) || GetWindow(h, GW_OWNER) || GetWindowTextLengthW(h) == 0) return TRUE;
+    GetWindowThreadProcessId(h, &pid);
+    for (i = 0; i < c->n; i++)
+        if (c->p[i].pid == pid) c->p[i].win = TRUE;
+    return TRUE;
+}
+
+/* 允许结束的进程：不是系统进程、不是服务、不是本程序 */
+static BOOL Killable(const PInfo *p, const DWORD *svc, int nsvc)
+{
+    int i;
+    if (p->pid <= 4 || p->pid == GetCurrentProcessId() || !p->path[0]) return FALSE;
+    if (IsUnder(p->path, g_windir)) return FALSE;
+    if (ContainsI(p->path, L"\\WindowsApps\\") || ContainsI(p->path, L"\\SystemApps\\")) return FALSE;
+    if (g_selfExe[0] && !_wcsicmp(p->path, g_selfExe)) return FALSE;
+    for (i = 0; i < nsvc; i++)
+        if (svc[i] == p->pid) return FALSE;
+    return TRUE;
+}
+
+static Rule *RuleFind(const WCHAR *dir)
+{
+    int i;
+    for (i = 0; i < g_nrules; i++)
+        if (!_wcsicmp(g_rules[i].dir, dir)) return &g_rules[i];
+    return NULL;
+}
+
+static Rule *RuleAdd(const WCHAR *dir, const WCHAR *mainExe, const WCHAR *name)
+{
+    Rule *r;
+    if (g_nrules == g_crules) {
+        int nc = g_crules ? g_crules * 2 : 8;
+        Rule *nr = (Rule *)realloc(g_rules, nc * sizeof(Rule));
+        if (!nr) return NULL;
+        g_rules = nr;
+        g_crules = nc;
+    }
+    r = &g_rules[g_nrules++];
+    memset(r, 0, sizeof(*r));
+    r->dir = Dup(dir);
+    r->mainExe = Dup(mainExe);
+    r->name = Dup(name);
+    return r;
+}
+
+static void RuleFree(Rule *r)
+{
+    free(r->dir); free(r->mainExe); free(r->name); free(r->tpid); free(r->tct);
+}
+
+static void LoadRules(void)
+{
+    HKEY k;
+    DWORD i;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, CLEAN_KEY, 0, KEY_READ, &k) != ERROR_SUCCESS) return;
+    for (i = 0; i < 1000; i++) {
+        WCHAR nm[MAX_PATH];
+        DWORD nl = MAX_PATH, ty = 0;
+        WCHAR *v, *bar;
+        LONG r = RegEnumValueW(k, i, nm, &nl, NULL, &ty, NULL, NULL);
+        if (r == ERROR_NO_MORE_ITEMS) break;
+        if (r != ERROR_SUCCESS || ty != REG_SZ || !nm[0]) continue;
+        v = RegStr(k, nm);
+        if (!v) continue;
+        bar = wcschr(v, L'|');
+        if (bar) {
+            *bar = 0;
+            RuleAdd(nm, v, bar + 1);
+        }
+        free(v);
+    }
+    RegCloseKey(k);
+}
+
+static BOOL SaveRule(const WCHAR *dir, const WCHAR *mainExe, const WCHAR *name)
+{
+    HKEY k;
+    WCHAR *v;
+    LONG r = RegCreateKeyExW(HKEY_CURRENT_USER, CLEAN_KEY, 0, NULL, 0, KEY_SET_VALUE, NULL, &k, NULL);
+    if (r != ERROR_SUCCESS) { ErrBox(L"无法保存设置。", (DWORD)r); return FALSE; }
+    v = Fmt(L"%ls|%ls", mainExe, name);
+    r = RegSetValueExW(k, dir, 0, REG_SZ, (const BYTE *)v, (DWORD)((wcslen(v) + 1) * sizeof(WCHAR)));
+    free(v);
+    RegCloseKey(k);
+    if (r != ERROR_SUCCESS) { ErrBox(L"无法保存设置。", (DWORD)r); return FALSE; }
+    return TRUE;
+}
+
+static void DeleteRule(const WCHAR *dir)
+{
+    HKEY k;
+    int i;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, CLEAN_KEY, 0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) {
+        RegDeleteValueW(k, dir);
+        RegCloseKey(k);
+    }
+    for (i = 0; i < g_nrules; i++) {
+        if (_wcsicmp(g_rules[i].dir, dir)) continue;
+        RuleFree(&g_rules[i]);
+        memmove(&g_rules[i], &g_rules[i + 1], (g_nrules - i - 1) * sizeof(Rule));
+        g_nrules--;
+        break;
+    }
+}
+
+static BOOL IsMainProc(const Rule *r, const PInfo *p)
+{
+    return !_wcsicmp(p->name, r->mainExe) && IsUnder(p->path, r->dir);
+}
+
+static BOOL RuleMainRunning(const Rule *r, const PInfo *P, int n)
+{
+    int i;
+    for (i = 0; i < n; i++)
+        if (IsMainProc(r, &P[i])) return TRUE;
+    return FALSE;
+}
+
+/* 记录主程序启动的所有子孙进程（不管它们在哪个文件夹） */
+static void RuleTrack(Rule *r, const PInfo *P, int n)
+{
+    char *in = (char *)calloc(n + 1, 1);
+    int i, j, k, changed = 1;
+    if (!in) return;
+    for (i = 0; i < n; i++)
+        if (IsMainProc(r, &P[i])) in[i] = 1;
+    while (changed) {
+        changed = 0;
+        for (i = 0; i < n; i++) {
+            if (in[i] || !P[i].ct) continue;
+            for (j = 0; j < n; j++) {
+                if (in[j] && P[j].pid == P[i].ppid && P[j].ct && P[j].ct <= P[i].ct) {
+                    in[i] = 1;
+                    changed = 1;
+                    break;
+                }
+            }
+        }
+    }
+    /* 去掉已经结束的 */
+    for (i = 0, k = 0; i < r->nt; i++) {
+        BOOL alive = FALSE;
+        for (j = 0; j < n; j++)
+            if (P[j].pid == r->tpid[i] && P[j].ct == r->tct[i]) { alive = TRUE; break; }
+        if (alive) { r->tpid[k] = r->tpid[i]; r->tct[k] = r->tct[i]; k++; }
+    }
+    r->nt = k;
+    for (i = 0; i < n; i++) {
+        BOOL have = FALSE;
+        if (!in[i] || IsMainProc(r, &P[i])) continue;
+        for (j = 0; j < r->nt; j++)
+            if (r->tpid[j] == P[i].pid && r->tct[j] == P[i].ct) { have = TRUE; break; }
+        if (have) continue;
+        if (r->nt == r->ct) {
+            int nc = r->ct ? r->ct * 2 : 32;
+            DWORD *np = (DWORD *)realloc(r->tpid, nc * sizeof(DWORD));
+            ULONGLONG *nct;
+            if (!np) break;
+            r->tpid = np;
+            nct = (ULONGLONG *)realloc(r->tct, nc * sizeof(ULONGLONG));
+            if (!nct) break;
+            r->tct = nct;
+            r->ct = nc;
+        }
+        r->tpid[r->nt] = P[i].pid;
+        r->tct[r->nt] = P[i].ct;
+        r->nt++;
+    }
+    free(in);
+}
+
+static BOOL RuleHit(const Rule *r, const PInfo *p)
+{
+    int j;
+    if (IsUnder(p->path, r->dir)) return TRUE;
+    for (j = 0; j < r->nt; j++)
+        if (r->tpid[j] == p->pid && r->tct[j] == p->ct) return TRUE;
+    return FALSE;
+}
+
+static int RuleLeftovers(const Rule *r, const PInfo *P, int n)
+{
+    DWORD *svc = NULL;
+    int ns = SvcPids(&svc), i, c = 0;
+    for (i = 0; i < n; i++)
+        if (RuleHit(r, &P[i]) && Killable(&P[i], svc, ns)) c++;
+    free(svc);
+    return c;
+}
+
+/* 结束残留进程，返回结束的个数 */
+static int RuleClean(Rule *r, const PInfo *P, int n, WCHAR *names, int cch)
+{
+    DWORD *svc = NULL;
+    int ns = SvcPids(&svc), i, killed = 0;
+    names[0] = 0;
+    for (i = 0; i < n; i++) {
+        HANDLE h;
+        if (!RuleHit(r, &P[i]) || !Killable(&P[i], svc, ns)) continue;
+        h = OpenProcess(PROCESS_TERMINATE, FALSE, P[i].pid);
+        if (!h) continue;
+        if (TerminateProcess(h, 1)) {
+            WCHAR item[MAX_PATH + 4];
+            killed++;
+            swprintf_s(item, MAX_PATH + 4, L"、%ls、", P[i].name);
+            if (!ContainsI(names, item + 1) && wcslen(names) + wcslen(P[i].name) + 2 < (size_t)cch) {
+                if (names[0]) wcscat_s(names, cch, L"、");
+                wcscat_s(names, cch, P[i].name);
+            }
+        }
+        CloseHandle(h);
+    }
+    free(svc);
+    r->nt = 0;
+    return killed;
+}
+
+static void TrayAdd(void)
+{
+    if (g_trayAdded) return;
+    memset(&g_nid, 0, sizeof(g_nid));
+    g_nid.cbSize = sizeof(g_nid);
+    g_nid.hWnd = g_hwnd;
+    g_nid.uID = 1;
+    g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
+    g_nid.uCallbackMessage = WM_APP_TRAY;
+    if (FAILED(LoadIconMetric(g_inst, MAKEINTRESOURCEW(1), LIM_SMALL, &g_nid.hIcon)))
+        g_nid.hIcon = LoadIcon(NULL, IDI_APPLICATION);
+    lstrcpynW(g_nid.szTip, APP_TITLE L"（正在监视软件退出）", 128);
+    if (Shell_NotifyIconW(NIM_ADD, &g_nid)) {
+        g_nid.uVersion = NOTIFYICON_VERSION_4;
+        Shell_NotifyIconW(NIM_SETVERSION, &g_nid);
+        g_trayAdded = TRUE;
+    }
+}
+
+static void TrayRemove(void)
+{
+    if (!g_trayAdded) return;
+    Shell_NotifyIconW(NIM_DELETE, &g_nid);
+    g_trayAdded = FALSE;
+}
+
+static void Notify(const WCHAR *title, const WCHAR *text)
+{
+    NOTIFYICONDATAW n;
+    TrayAdd();
+    if (!g_trayAdded) return;
+    n = g_nid;
+    n.uFlags = NIF_INFO;
+    lstrcpynW(n.szInfoTitle, title, 64);
+    lstrcpynW(n.szInfo, text, 256);
+    n.dwInfoFlags = NIIF_INFO;
+    Shell_NotifyIconW(NIM_MODIFY, &n);
+}
+
+/* 每 2 秒检查一次 */
+static void Poll(void)
+{
+    PInfo *P = NULL;
+    int n, i;
+    if (!g_nrules) return;
+    n = Snap(&P);
+    if (!n) { free(P); return; }
+    for (i = 0; i < g_nrules; i++) {
+        Rule *r = &g_rules[i];
+        if (RuleMainRunning(r, P, n)) {
+            r->running = TRUE;
+            r->pending = 0;
+            RuleTrack(r, P, n);
+        } else if (r->running) {
+            r->running = FALSE;
+            r->pending = GetTickCount();
+            if (!r->pending) r->pending = 1;
+        } else if (r->pending && GetTickCount() - r->pending >= 3000) {
+            WCHAR names[300];
+            int k = RuleClean(r, P, n, names, 300);
+            r->pending = 0;
+            if (k > 0) {
+                WCHAR *m = Fmt(L"“%ls”已退出，已结束 %d 个残留进程：%ls", r->name, k, names);
+                Notify(L"退出清理", m);
+                free(m);
+                g_dirty[2] = TRUE;
+            }
+        }
+    }
+    free(P);
+}
+
+/* 开机登录后在后台运行本程序（计划任务，管理员权限） */
+static BOOL BgTaskExists(void)
+{
+    ITaskService *ts = TaskSvc();
+    ITaskFolder *root = NULL;
+    IRegisteredTask *t = NULL;
+    BOOL ok = FALSE;
+    BSTR rp, tp;
+    if (!ts) return FALSE;
+    rp = SysAllocString(L"\\");
+    tp = SysAllocString(BG_TASK_NAME);
+    if (SUCCEEDED(ITaskService_GetFolder(ts, rp, &root)) && root) {
+        if (SUCCEEDED(ITaskFolder_GetTask(root, tp, &t)) && t) {
+            ok = TRUE;
+            IRegisteredTask_Release(t);
+        }
+        ITaskFolder_Release(root);
+    }
+    SysFreeString(rp);
+    SysFreeString(tp);
+    return ok;
+}
+
+static void XmlEsc(const WCHAR *s, WCHAR *out, int cch)
+{
+    int o = 0;
+    for (; *s && o < cch - 7; s++) {
+        const WCHAR *rep = *s == L'&' ? L"&amp;" : *s == L'<' ? L"&lt;" : *s == L'>' ? L"&gt;" : NULL;
+        if (rep) { while (*rep) out[o++] = *rep++; }
+        else out[o++] = *s;
+    }
+    out[o] = 0;
+}
+
+static BOOL BgTaskSet(BOOL on)
+{
+    ITaskService *ts = TaskSvc();
+    ITaskFolder *root = NULL;
+    BSTR rp, bn;
+    HRESULT hr = E_FAIL;
+    if (!ts) { ErrBox(L"无法连接任务计划程序。", ERROR_SERVICE_NOT_ACTIVE); return FALSE; }
+    rp = SysAllocString(L"\\");
+    bn = SysAllocString(BG_TASK_NAME);
+    if (SUCCEEDED(ITaskService_GetFolder(ts, rp, &root)) && root) {
+        if (on) {
+            WCHAR user[256], uesc[512], pesc[MAX_PATH * 2];
+            WCHAR *xml;
+            BSTR bx;
+            VARIANT e;
+            IRegisteredTask *t = NULL;
+            ExpandEnvironmentStringsW(L"%USERDOMAIN%\\%USERNAME%", user, 256);
+            XmlEsc(user, uesc, 512);
+            XmlEsc(g_selfExe, pesc, MAX_PATH * 2);
+            xml = Fmt(L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>"
+                      L"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">"
+                      L"<RegistrationInfo><Description>软件与进程开机启动控制：登录后在后台运行，软件退出时清理残留进程</Description></RegistrationInfo>"
+                      L"<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>%ls</UserId></LogonTrigger></Triggers>"
+                      L"<Principals><Principal id=\"Author\"><UserId>%ls</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>"
+                      L"<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"
+                      L"<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>7</Priority></Settings>"
+                      L"<Actions Context=\"Author\"><Exec><Command>%ls</Command><Arguments>/tray</Arguments></Exec></Actions></Task>",
+                      uesc, uesc, pesc);
+            bx = SysAllocString(xml);
+            VariantInit(&e);
+            hr = ITaskFolder_RegisterTask(root, bn, bx, TASK_CREATE_OR_UPDATE, e, e, TASK_LOGON_INTERACTIVE_TOKEN, e, &t);
+            if (t) IRegisteredTask_Release(t);
+            SysFreeString(bx);
+            free(xml);
+        } else {
+            hr = ITaskFolder_DeleteTask(root, bn, 0);
+        }
+        ITaskFolder_Release(root);
+    }
+    SysFreeString(rp);
+    SysFreeString(bn);
+    if (FAILED(hr)) {
+        ErrBox(on ? L"无法设置开机后台运行。" : L"无法取消开机后台运行。",
+               (DWORD)(HRESULT_FACILITY(hr) == FACILITY_WIN32 ? HRESULT_CODE(hr) : hr));
+        return FALSE;
+    }
+    return TRUE;
+}
+
+typedef struct { WCHAR dir[MAX_PATH]; WCHAR name[260]; int alive; } Grp;
+
+static WCHAR *GroupNote(const Row *r)
+{
+    return r->on ? Fmt(L"已开启：%ls 退出后，自动结束这个软件文件夹里的其余进程，以及它启动过的子进程。", r->c2)
+                 : Fmt(L"勾选后：%ls 退出时，会自动结束这个软件留在后台的其余进程。", r->c2);
+}
+
+static void BuildGroups(void)
+{
+    Rows *rs = &g_rows[2], apps;
+    PInfo *P = NULL;
+    DWORD *svc = NULL;
+    Grp *G = NULL;
+    int *gi;
+    int n, ns, i, j, ng = 0, cg = 0;
+    WinCtx wc;
+
+    FreeRows(rs);
+    memset(&apps, 0, sizeof(apps));
+    LoadUninstall(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", KEY_WOW64_64KEY, &apps);
+    LoadUninstall(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall", KEY_WOW64_64KEY, &apps);
+    LoadUninstall(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall", 0, &apps);
+    n = Snap(&P);
+    ns = SvcPids(&svc);
+    wc.p = P;
+    wc.n = n;
+    EnumWindows(WinEnum, (LPARAM)&wc);
+    gi = (int *)malloc((n + 1) * sizeof(int));
+    if (!gi) { free(P); free(svc); FreeRows(&apps); return; }
+
+    /* 1. 每个进程归到一个软件文件夹 */
+    for (i = 0; i < n; i++) {
+        WCHAR dir[MAX_PATH] = L"", name[260] = L"";
+        gi[i] = -1;
+        if (!Killable(&P[i], svc, ns)) continue;
+        for (j = 0; j < g_nrules; j++) {
+            if (IsUnder(P[i].path, g_rules[j].dir)) {
+                lstrcpynW(dir, g_rules[j].dir, MAX_PATH);
+                lstrcpynW(name, g_rules[j].name, 260);
+                break;
+            }
+        }
+        if (!dir[0]) {
+            size_t best = 0;
+            for (j = 0; j < apps.n; j++) {
+                WCHAR d[MAX_PATH];
+                if (!apps.r[j].dir || !apps.r[j].dir[0]) continue;
+                lstrcpynW(d, apps.r[j].dir, MAX_PATH);
+                PathRemoveBackslashW(d);
+                if (BadInstallDir(d) || IsRootDir(d) || ContainsI(d, L"\\Common Files")) continue;
+                if (IsUnder(P[i].path, d) && wcslen(d) > best) {
+                    best = wcslen(d);
+                    lstrcpynW(dir, d, MAX_PATH);
+                    lstrcpynW(name, apps.r[j].name, 260);
+                }
+            }
+        }
+        if (!dir[0]) {
+            FallbackDir(P[i].path, dir);
+            lstrcpynW(name, PathFindFileNameW(dir), 260);
+        }
+        if (IsRootDir(dir)) {
+            lstrcpynW(dir, P[i].path, MAX_PATH);
+            lstrcpynW(name, P[i].name, 260);
+        }
+        for (j = 0; j < ng; j++)
+            if (!_wcsicmp(G[j].dir, dir)) break;
+        if (j == ng) {
+            if (ng == cg) {
+                int nc = cg ? cg * 2 : 64;
+                Grp *g2 = (Grp *)realloc(G, nc * sizeof(Grp));
+                if (!g2) continue;
+                G = g2;
+                cg = nc;
+            }
+            memset(&G[ng], 0, sizeof(Grp));
+            lstrcpynW(G[ng].dir, dir, MAX_PATH);
+            lstrcpynW(G[ng].name, name, 260);
+            G[ng].alive = 1;
+            ng++;
+        }
+        gi[i] = j;
+    }
+
+    /* 2. 嵌套的文件夹合并到外层 */
+    for (j = 0; j < ng; j++) {
+        int best = -1, k;
+        size_t bl = 0;
+        if (RuleFind(G[j].dir)) continue;
+        for (k = 0; k < ng; k++) {
+            size_t l;
+            if (k == j || !G[k].alive) continue;
+            l = wcslen(G[k].dir);
+            if (l < wcslen(G[j].dir) && IsUnder(G[j].dir, G[k].dir) && (best < 0 || l < bl)) {
+                best = k;
+                bl = l;
+            }
+        }
+        if (best >= 0) {
+            for (i = 0; i < n; i++)
+                if (gi[i] == j) gi[i] = best;
+            G[j].alive = 0;
+        }
+    }
+
+    /* 3. 生成列表 */
+    for (j = 0; j < ng; j++) {
+        WCHAR exes[1024] = L"|", sum[400] = L"", mainExe[MAX_PATH] = L"";
+        int cnt = 0, bestScore = -1;
+        Rule *ru;
+        Row *r;
+        if (!G[j].alive) continue;
+        for (i = 0; i < n; i++) {
+            WCHAR tag[MAX_PATH + 2];
+            int root = 1, k, sc;
+            if (gi[i] != j) continue;
+            cnt++;
+            swprintf_s(tag, MAX_PATH + 2, L"|%ls|", P[i].name);
+            if (!ContainsI(exes, tag) && wcslen(exes) + wcslen(P[i].name) + 2 < 1024) {
+                wcscat_s(exes, 1024, P[i].name);
+                wcscat_s(exes, 1024, L"|");
+            }
+            for (k = 0; k < n; k++)
+                if (gi[k] == j && P[k].pid == P[i].ppid && P[k].ct && P[k].ct <= P[i].ct) { root = 0; break; }
+            sc = root * 2 + (P[i].win ? 4 : 0);
+            if (sc > bestScore) {
+                bestScore = sc;
+                lstrcpynW(mainExe, P[i].name, MAX_PATH);
+            }
+        }
+        if (!cnt) continue;
+        {
+            WCHAR tmp[1024], *ctx = NULL, *tok;
+            lstrcpynW(tmp, exes, 1024);
+            tok = wcstok_s(tmp, L"|", &ctx);
+            while (tok) {
+                int c = 0;
+                WCHAR part[MAX_PATH + 16];
+                for (i = 0; i < n; i++)
+                    if (gi[i] == j && !_wcsicmp(P[i].name, tok)) c++;
+                swprintf_s(part, MAX_PATH + 16, L"%ls%ls ×%d", sum[0] ? L"、" : L"", tok, c);
+                if (wcslen(sum) + wcslen(part) < 380) wcscat_s(sum, 400, part);
+                tok = wcstok_s(NULL, L"|", &ctx);
+            }
+        }
+        ru = RuleFind(G[j].dir);
+        r = AddRow(rs);
+        if (!r) break;
+        r->kind = K_GROUP;
+        r->name = Dup(G[j].name);
+        r->key = Dup(G[j].dir);
+        r->path = Dup(G[j].dir);
+        r->dir = Dup(exes);
+        r->aux = cnt;
+        r->on = ru != NULL;
+        r->c2 = Dup(ru ? ru->mainExe : mainExe);
+        r->c3 = Fmt(L"%d 个：%ls", cnt, sum);
+        r->note = GroupNote(r);
+    }
+
+    /* 4. 已开启、但现在没有运行的软件 */
+    for (j = 0; j < g_nrules; j++) {
+        Row *r;
+        BOOL found = FALSE;
+        for (i = 0; i < rs->n; i++)
+            if (!_wcsicmp(rs->r[i].key, g_rules[j].dir)) { found = TRUE; break; }
+        if (found) continue;
+        r = AddRow(rs);
+        if (!r) break;
+        r->kind = K_GROUP;
+        r->name = Dup(g_rules[j].name);
+        r->key = Dup(g_rules[j].dir);
+        r->path = Dup(g_rules[j].dir);
+        r->dir = Dup(L"|");
+        r->on = TRUE;
+        r->c2 = Dup(g_rules[j].mainExe);
+        r->c3 = Dup(L"未运行");
+        r->note = GroupNote(r);
+    }
+    free(gi);
+    free(G);
+    free(P);
+    free(svc);
+    FreeRows(&apps);
+}
+
+/* 勾选时选择主程序 */
+static BOOL PickMain(Row *r, WCHAR *out)
+{
+    WCHAR tmp[1024], *ctx = NULL, *tok;
+    WCHAR names[32][MAX_PATH];
+    int cnt = 0, cmd, i;
+    HMENU m;
+    POINT pt;
+    lstrcpynW(out, r->c2 ? r->c2 : L"", MAX_PATH);
+    lstrcpynW(tmp, r->dir ? r->dir : L"", 1024);
+    tok = wcstok_s(tmp, L"|", &ctx);
+    while (tok && cnt < 32) {
+        lstrcpynW(names[cnt++], tok, MAX_PATH);
+        tok = wcstok_s(NULL, L"|", &ctx);
+    }
+    if (cnt <= 1) {
+        if (cnt == 1) lstrcpynW(out, names[0], MAX_PATH);
+        return out[0] != 0;
+    }
+    m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"请选择主程序（它退出时，结束其余进程）：");
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    for (i = 0; i < cnt; i++) {
+        AppendMenuW(m, MF_STRING, 100 + i, names[i]);
+        if (!_wcsicmp(names[i], out)) SetMenuDefaultItem(m, 100 + i, FALSE);
+    }
+    GetCursorPos(&pt);
+    SetForegroundWindow(g_hwnd);
+    cmd = (int)TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_hwnd, NULL);
+    DestroyMenu(m);
+    if (cmd < 100 || cmd >= 100 + cnt) return FALSE;
+    lstrcpynW(out, names[cmd - 100], MAX_PATH);
+    return TRUE;
+}
+
+static BOOL ApplyGroup(Row *r, BOOL want)
+{
+    if (!want) {
+        DeleteRule(r->key);
+        return TRUE;
+    }
+    {
+        WCHAR mainExe[MAX_PATH];
+        PInfo *P = NULL;
+        int n, left;
+        Rule *nr;
+        if (!PickMain(r, mainExe)) return FALSE;
+        if (!SaveRule(r->key, mainExe, r->name)) return FALSE;
+        RuleAdd(r->key, mainExe, r->name);
+        SetStr(&r->c2, Dup(mainExe));
+        TrayAdd();
+        if (!BgTaskExists()) {
+            if (MessageBoxW(g_hwnd,
+                    L"退出清理需要本程序在后台运行。\n\n"
+                    L"要让本程序在开机登录后自动在后台运行吗？（推荐）\n\n"
+                    L"选“否”的话，每次重启电脑后要手动打开一次本程序，退出清理才会生效。",
+                    APP_TITLE, MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                if (BgTaskSet(TRUE)) SendMessageW(g_bg, BM_SETCHECK, BST_CHECKED, 0);
+            }
+        }
+        n = Snap(&P);
+        nr = RuleFind(r->key);
+        if (nr && n && !RuleMainRunning(nr, P, n)) {
+            left = RuleLeftovers(nr, P, n);
+            if (left > 0) {
+                WCHAR *m = Fmt(L"“%ls”的主程序 %ls 现在没有运行，但还有 %d 个相关进程留在后台。\n\n要现在就结束它们吗？",
+                               r->name, mainExe, left);
+                if (MessageBoxW(g_hwnd, m, APP_TITLE, MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                    WCHAR names[300];
+                    int k = RuleClean(nr, P, n, names, 300);
+                    WCHAR *m2 = Fmt(L"已结束 %d 个残留进程：%ls", k, names);
+                    MessageBoxW(g_hwnd, m2, APP_TITLE, MB_OK | MB_ICONINFORMATION);
+                    free(m2);
+                    SetStr(&r->c3, Dup(L"已清理残留进程"));
+                }
+                free(m);
+            }
+        } else if (nr && n) {
+            nr->running = TRUE;
+            RuleTrack(nr, P, n);
+        }
+        free(P);
+    }
+    return TRUE;
+}
+
+static void ShowMain(void)
+{
+    ShowWindow(g_hwnd, IsIconic(g_hwnd) ? SW_RESTORE : SW_SHOW);
+    SetForegroundWindow(g_hwnd);
+    if (!g_uiLoaded) {
+        g_uiLoaded = TRUE;
+        PostMessageW(g_hwnd, WM_APP_LOAD, 0, 0);
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* 修改操作                                                            */
 /* ------------------------------------------------------------------ */
 static BOOL SetSvc(const WCHAR *name, BOOL on)
@@ -1230,6 +2052,8 @@ static BOOL Apply(Row *r, BOOL want)
         return SetSvc(r->key, want);
     case K_TASK:
         return SetTask(r->key, want);
+    case K_GROUP:
+        return ApplyGroup(r, want);
     default:
         if (r->st >= 0) return SetStartup(r->st, want);
         if (!want) return TRUE;
@@ -1261,6 +2085,8 @@ static const WCHAR *COLS0[] = {L"软件名称", L"状态", L"发行商", L"启�
 static const int W0[] = {270, 90, 180, 170, 460};
 static const WCHAR *COLS1[] = {L"名称", L"类型", L"运行状态", L"程序路径", L"说明"};
 static const int W1[] = {240, 95, 170, 330, 560};
+static const WCHAR *COLS2[] = {L"软件", L"主程序", L"当前相关进程", L"软件文件夹", L"说明"};
+static const int W2[] = {230, 150, 330, 330, 520};
 
 static Rows *g_sortRows;
 static int CmpRows(const void *a, const void *b)
@@ -1318,16 +2144,16 @@ static void UpdateGroups(int t)
         it.iItem = i;
         if (ListView_GetItem(lv, &it) && g_rows[t].r[it.lParam].on) on++;
     }
-    swprintf_s(b, 100, L"开机启动（%d）", on);
+    swprintf_s(b, 100, t == 2 ? L"已开启退出清理（%d）" : L"开机启动（%d）", on);
     SetGroupTitle(lv, 1, b);
-    swprintf_s(b, 100, L"开机不启动（%d）", n - on);
+    swprintf_s(b, 100, t == 2 ? L"未开启（%d）" : L"开机不启动（%d）", n - on);
     SetGroupTitle(lv, 2, b);
 }
 
 static void UpdateStatus(void)
 {
     Rows *rs = &g_rows[g_cur];
-    int on = 0, k[5] = {0}, i;
+    int on = 0, k[6] = {0}, i;
     WCHAR b[600];
     for (i = 0; i < rs->n; i++) {
         if (rs->r[i].on) on++;
@@ -1336,9 +2162,12 @@ static void UpdateStatus(void)
     if (g_cur == 0)
         swprintf_s(b, 600, L"共 %d 项（已安装软件 %d，其他启动项 %d）：开机启动 %d 项，开机不启动 %d 项。双击一行可查看详情。",
                    rs->n, k[K_APP], k[K_STARTUP], on, rs->n - on);
-    else
+    else if (g_cur == 1)
         swprintf_s(b, 600, L"共 %d 项（服务 %d，启动项 %d，计划任务 %d，进程 %d）：开机启动 %d 项。标有【不可更改】的是系统必需项目。双击一行可查看详情。",
                    rs->n, k[K_SERVICE], k[K_STARTUP], k[K_TASK], k[K_PROCESS], on);
+    else
+        swprintf_s(b, 600, L"共 %d 个软件，已开启退出清理 %d 个。%ls系统进程和系统服务不会被结束。",
+                   rs->n, on, g_nrules ? L"关闭窗口后程序会在托盘里继续监视。" : L"");
     SendMessageW(g_status, SB_SETTEXTW, 0, (LPARAM)b);
 }
 
@@ -1353,7 +2182,7 @@ static void Populate(int t)
     if (!idx) return;
     for (i = 0; i < rs->n; i++) {
         Row *r = &rs->r[i];
-        if (ContainsI(r->name, q) || ContainsI(r->c2, q) || ContainsI(r->path, q) || ContainsI(r->note, q))
+        if (ContainsI(r->name, q) || ContainsI(r->c2, q) || ContainsI(r->c3, q) || ContainsI(r->path, q) || ContainsI(r->note, q))
             idx[n++] = i;
     }
     g_sortRows = rs;
@@ -1387,23 +2216,33 @@ static void Populate(int t)
 static void Load(int t)
 {
     HCURSOR old = SetCursor(LoadCursor(NULL, IDC_WAIT));
-    SendMessageW(g_status, SB_SETTEXTW, 0, (LPARAM)(t == 0 ? L"正在读取已安装的软件…" : L"正在读取服务、计划任务和进程…"));
+    SendMessageW(g_status, SB_SETTEXTW, 0, (LPARAM)(t == 0 ? L"正在读取已安装的软件…"
+                                                    : t == 1 ? L"正在读取服务、计划任务和进程…"
+                                                    : L"正在读取正在运行的软件…"));
     UpdateWindow(g_status);
     if (t == 0) BuildApps();
-    else BuildProcs();
+    else if (t == 1) BuildProcs();
+    else {
+        BuildGroups();
+        SendMessageW(g_bg, BM_SETCHECK, BgTaskExists() ? BST_CHECKED : BST_UNCHECKED, 0);
+    }
     g_loaded[t] = TRUE;
     g_dirty[t] = FALSE;
     SetCursor(old);
 }
 
+static void Layout(void);
+
 static void SwitchTab(int t)
 {
+    int u;
     g_cur = t;
-    ShowWindow(g_lv[t], SW_SHOW);
-    ShowWindow(g_lv[1 - t], SW_HIDE);
-    SetWindowTextW(g_hint, t == 0
-        ? L"勾选 = 开机启动，取消勾选 = 开机不启动。开机启动的软件排在前面。"
-        : L"包括系统服务、启动项、开机/登录时运行的计划任务和正在运行的进程。请先看“说明”列。");
+    for (u = 0; u < NTABS; u++) ShowWindow(g_lv[u], u == t ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_bg, t == 2 ? SW_SHOW : SW_HIDE);
+    SetWindowTextW(g_hint, t == 0 ? L"勾选 = 开机启动，取消勾选 = 开机不启动。开机启动的软件排在前面。"
+                         : t == 1 ? L"包括系统服务、启动项、开机/登录时运行的计划任务和正在运行的进程。请先看“说明”列。"
+                         : L"勾选一个软件后，它的主程序退出时，会自动结束它留在后台的其余进程。");
+    Layout();
     if (!g_loaded[t] || g_dirty[t]) Load(t);
     Populate(t);
 }
@@ -1411,8 +2250,9 @@ static void SwitchTab(int t)
 static void RefreshAll(void)
 {
     HCURSOR old = SetCursor(LoadCursor(NULL, IDC_WAIT));
+    int u;
     LoadStartups();
-    g_loaded[0] = g_loaded[1] = FALSE;
+    for (u = 0; u < NTABS; u++) g_loaded[u] = FALSE;
     Load(g_cur);
     Populate(g_cur);
     SetCursor(old);
@@ -1424,7 +2264,7 @@ static void OnToggle(int t, int i)
     LVITEMW it;
     Row *r;
     BOOL want;
-    int c;
+    int c, u;
     memset(&it, 0, sizeof(it));
     it.mask = LVIF_PARAM;
     it.iItem = i;
@@ -1443,6 +2283,8 @@ static void OnToggle(int t, int i)
         SetStr(&r->c3, SvcStatus(r->aux, want ? SERVICE_AUTO_START : SERVICE_DEMAND_START, FALSE));
     } else if (r->kind == K_TASK) {
         SetStr(&r->c3, TaskStatus(want, r->aux));
+    } else if (r->kind == K_GROUP) {
+        SetStr(&r->note, GroupNote(r));
     } else if (t == 0) {
         FillApp(r);
     }
@@ -1454,7 +2296,9 @@ static void OnToggle(int t, int i)
     for (c = 0; c < 5; c++) ListView_SetItemText(lv, i, c, (LPWSTR)Col(t, r, c));
     UpdateGroups(t);
     UpdateStatus();
-    g_dirty[1 - t] = TRUE;
+    if (t != 2)
+        for (u = 0; u < 2; u++)
+            if (u != t) g_dirty[u] = TRUE;
 }
 
 static void RowExe(Row *r, WCHAR *out)
@@ -1480,6 +2324,25 @@ static void ShowDetails(int t, int i)
     it.iItem = i;
     if (!ListView_GetItem(g_lv[t], &it)) return;
     r = &g_rows[t].r[it.lParam];
+    if (t == 2) {
+        DWORD a = GetFileAttributesW(r->path);
+        BOOL isDir = a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+        can = a != INVALID_FILE_ATTRIBUTES;
+        m = Fmt(L"软件：%ls\n主程序：%ls\n当前相关进程：%ls\n软件文件夹：%ls\n\n说明：%ls%ls",
+                r->name, r->c2 ? r->c2 : L"", r->c3 ? r->c3 : L"", r->path ? r->path : L"",
+                r->note ? r->note : L"", can ? L"\n\n要打开这个文件夹吗？" : L"");
+        if (MessageBoxW(g_hwnd, m, APP_TITLE, can ? (MB_YESNO | MB_ICONINFORMATION) : (MB_OK | MB_ICONINFORMATION)) == IDYES) {
+            if (isDir) {
+                ShellExecuteW(g_hwnd, L"open", r->path, NULL, NULL, SW_SHOWNORMAL);
+            } else {
+                WCHAR *args = Fmt(L"/select,\"%ls\"", r->path);
+                ShellExecuteW(g_hwnd, L"open", L"explorer.exe", args, NULL, SW_SHOWNORMAL);
+                free(args);
+            }
+        }
+        free(m);
+        return;
+    }
     RowExe(r, exe);
     can = FileExists(exe);
     if (t == 0)
@@ -1501,7 +2364,7 @@ static void ShowDetails(int t, int i)
 static void MakeFont(void)
 {
     NONCLIENTMETRICSW m;
-    HWND kids[7];
+    HWND kids[9];
     int i;
     memset(&m, 0, sizeof(m));
     m.cbSize = sizeof(m);
@@ -1510,37 +2373,44 @@ static void MakeFont(void)
         g_font = CreateFontIndirectW(&m.lfMessageFont);
     else
         g_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
-    kids[0] = g_tab; kids[1] = g_lv[0]; kids[2] = g_lv[1]; kids[3] = g_search;
-    kids[4] = g_refresh; kids[5] = g_status; kids[6] = g_hint;
-    for (i = 0; i < 7; i++)
+    kids[0] = g_tab; kids[1] = g_lv[0]; kids[2] = g_lv[1]; kids[3] = g_lv[2]; kids[4] = g_search;
+    kids[5] = g_refresh; kids[6] = g_status; kids[7] = g_hint; kids[8] = g_bg;
+    for (i = 0; i < 9; i++)
         if (kids[i]) SendMessageW(kids[i], WM_SETFONT, (WPARAM)g_font, TRUE);
 }
 
 static void Layout(void)
 {
     RECT rc, sr, d;
-    int m = S(8), sh, p = S(6), eh = S(28), top;
+    int m = S(8), sh, p = S(6), eh = S(28), top, hx, hr, u;
     if (!g_tab) return;
     SendMessageW(g_status, WM_SIZE, 0, 0);
     GetWindowRect(g_status, &sr);
     sh = sr.bottom - sr.top;
     GetClientRect(g_hwnd, &rc);
     rc.bottom -= sh;
-    /* 顶部工具行：搜索框、刷新按钮、提示文字 */
+    /* 顶部工具行：搜索框、刷新按钮、提示文字（标签三还有“开机后台运行”勾选框） */
     MoveWindow(g_search, m, m, S(260), eh, TRUE);
     MoveWindow(g_refresh, m + S(268), m, S(90), eh, TRUE);
-    MoveWindow(g_hint, m + S(372), m + S(6), rc.right - m - (m + S(372)), eh - S(6), TRUE);
+    hx = m + S(372);
+    hr = rc.right - m;
+    if (g_cur == 2) {
+        int bw = S(300);
+        MoveWindow(g_bg, hr - bw, m, bw, eh, TRUE);
+        hr -= bw + S(10);
+    }
+    MoveWindow(g_hint, hx, m + S(6), hr > hx ? hr - hx : 0, eh - S(6), TRUE);
     top = m + eh + S(8);
     /* 标签页和列表 */
     MoveWindow(g_tab, m, top, rc.right - 2 * m, rc.bottom - top - m, TRUE);
     SetRect(&d, m, top, rc.right - m, rc.bottom - m);
     TabCtrl_AdjustRect(g_tab, FALSE, &d);
     d.left += p; d.top += p; d.right -= p; d.bottom -= p;
-    MoveWindow(g_lv[0], d.left, d.top, d.right - d.left, d.bottom - d.top, TRUE);
-    MoveWindow(g_lv[1], d.left, d.top, d.right - d.left, d.bottom - d.top, TRUE);
+    for (u = 0; u < NTABS; u++)
+        MoveWindow(g_lv[u], d.left, d.top, d.right - d.left, d.bottom - d.top, TRUE);
 }
 
-static HWND MakeListView(int id, const WCHAR **cols, const int *w)
+static HWND MakeListView(int id, const WCHAR **cols, const int *w, const WCHAR *g1, const WCHAR *g2)
 {
     HWND lv = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
                               WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS | LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL,
@@ -1562,13 +2432,31 @@ static HWND MakeListView(int id, const WCHAR **cols, const int *w)
         memset(&g, 0, sizeof(g));
         g.cbSize = sizeof(g);
         g.mask = LVGF_HEADER | LVGF_GROUPID | LVGF_STATE;
-        g.pszHeader = (LPWSTR)(i == 1 ? L"开机启动" : L"开机不启动");
+        g.pszHeader = (LPWSTR)(i == 1 ? g1 : g2);
         g.iGroupId = i;
         g.stateMask = LVGS_COLLAPSIBLE;
         g.state = LVGS_COLLAPSIBLE;
         ListView_InsertGroup(lv, -1, &g);
     }
     return lv;
+}
+
+static void TrayMenu(HWND hwnd)
+{
+    HMENU m = CreatePopupMenu();
+    POINT pt;
+    int c;
+    AppendMenuW(m, MF_STRING, 1, L"打开主界面");
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m, MF_STRING, 2, L"退出（停止监视）");
+    SetMenuDefaultItem(m, 1, FALSE);
+    GetCursorPos(&pt);
+    SetForegroundWindow(hwnd);
+    c = (int)TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    DestroyMenu(m);
+    if (c == 1) ShowMain();
+    else if (c == 2) DestroyWindow(hwnd);
 }
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -1586,6 +2474,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         TabCtrl_InsertItem(g_tab, 0, &ti);
         ti.pszText = L"  开机启动进程管理  ";
         TabCtrl_InsertItem(g_tab, 1, &ti);
+        ti.pszText = L"  软件退出清理  ";
+        TabCtrl_InsertItem(g_tab, 2, &ti);
         g_search = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
                                    0, 0, 0, 0, hwnd, (HMENU)IDC_SEARCH, g_inst, NULL);
         SendMessageW(g_search, EM_SETCUEBANNER, TRUE, (LPARAM)L"搜索名称、路径或说明");
@@ -1593,8 +2483,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                                     0, 0, 0, 0, hwnd, (HMENU)IDC_REFRESH, g_inst, NULL);
         g_hint = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_ENDELLIPSIS | SS_NOPREFIX,
                                  0, 0, 0, 0, hwnd, (HMENU)IDC_HINT, g_inst, NULL);
-        g_lv[0] = MakeListView(IDC_LV0, COLS0, W0);
-        g_lv[1] = MakeListView(IDC_LV1, COLS1, W1);
+        g_bg = CreateWindowExW(0, L"BUTTON", L"开机后自动在后台运行（退出清理需要）",
+                               WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
+                               0, 0, 0, 0, hwnd, (HMENU)IDC_BG, g_inst, NULL);
+        g_lv[0] = MakeListView(IDC_LV0, COLS0, W0, L"开机启动", L"开机不启动");
+        g_lv[1] = MakeListView(IDC_LV1, COLS1, W1, L"开机启动", L"开机不启动");
+        g_lv[2] = MakeListView(IDC_LV2, COLS2, W2, L"已开启退出清理", L"未开启");
         g_status = CreateWindowExW(0, STATUSCLASSNAMEW, L"", WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP,
                                    0, 0, 0, 0, hwnd, (HMENU)IDC_STATUS, g_inst, NULL);
         /* 后创建的子窗口在下层；把标签页控件压到最底层，否则它会盖住列表 */
@@ -1604,9 +2498,38 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     case WM_APP_LOAD:
         LoadStartups();
-        SwitchTab(0);
-        SetFocus(g_lv[0]);
+        SwitchTab(g_cur);
+        SetFocus(g_lv[g_cur]);
         return 0;
+    case WM_APP_SHOW:
+        ShowMain();
+        return 0;
+    case WM_APP_TRAY:
+        switch (LOWORD(lp)) {
+        case NIN_SELECT:
+        case NIN_KEYSELECT:
+        case WM_LBUTTONDBLCLK:
+            ShowMain();
+            break;
+        case WM_CONTEXTMENU:
+            TrayMenu(hwnd);
+            break;
+        }
+        return 0;
+    case WM_TIMER:
+        if (wp == IDT_POLL) Poll();
+        return 0;
+    case WM_CLOSE:
+        if (g_nrules > 0) {
+            ShowWindow(hwnd, SW_HIDE);
+            TrayAdd();
+            if (!g_balloonShown) {
+                g_balloonShown = TRUE;
+                Notify(APP_TITLE, L"程序在托盘里继续监视软件退出、清理残留进程。双击托盘图标打开，右键可以退出。");
+            }
+            return 0;
+        }
+        break;
     case WM_SIZE:
         Layout();
         return 0;
@@ -1621,7 +2544,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         RECT *r = (RECT *)lp;
         g_dpi = HIWORD(wp);
         MakeFont();
-        for (t = 0; t < 2; t++)
+        for (t = 0; t < NTABS; t++)
             for (c = 0; c < 5; c++)
                 ListView_SetColumnWidth(g_lv[t], c, MulDiv(ListView_GetColumnWidth(g_lv[t], c), g_dpi, old));
         SetWindowPos(hwnd, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1629,16 +2552,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_CTLCOLORSTATIC:
-        if ((HWND)lp == g_hint) {
+        if ((HWND)lp == g_hint || (HWND)lp == g_bg) {
             HDC dc = (HDC)wp;
             SetBkColor(dc, GetSysColor(COLOR_BTNFACE));
-            SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
+            SetTextColor(dc, GetSysColor((HWND)lp == g_hint ? COLOR_GRAYTEXT : COLOR_BTNTEXT));
             return (LRESULT)GetSysColorBrush(COLOR_BTNFACE);
         }
         break;
     case WM_COMMAND:
         if (LOWORD(wp) == IDC_REFRESH && HIWORD(wp) == BN_CLICKED) {
             RefreshAll();
+            return 0;
+        }
+        if (LOWORD(wp) == IDC_BG && HIWORD(wp) == BN_CLICKED) {
+            BOOL want = SendMessageW(g_bg, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            if (!BgTaskSet(want)) SendMessageW(g_bg, BM_SETCHECK, want ? BST_UNCHECKED : BST_CHECKED, 0);
+            g_dirty[1] = TRUE;
             return 0;
         }
         if (LOWORD(wp) == IDC_SEARCH && HIWORD(wp) == EN_CHANGE) {
@@ -1653,7 +2582,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             SwitchTab(TabCtrl_GetCurSel(g_tab));
             return 0;
         }
-        for (t = 0; t < 2; t++) {
+        for (t = 0; t < NTABS; t++) {
             if (nh->hwndFrom != g_lv[t]) continue;
             if (nh->code == LVN_ITEMCHANGED) {
                 NMLISTVIEW *nm = (NMLISTVIEW *)lp;
@@ -1673,9 +2602,21 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         OnToggle((int)wp, (int)lp);
         return 0;
     case WM_DESTROY:
+        KillTimer(hwnd, IDT_POLL);
+        TrayRemove();
         if (g_ts) { ITaskService_Release(g_ts); g_ts = NULL; }
         PostQuitMessage(0);
         return 0;
+    default:
+        if (g_msgTaskbarCreated && msg == g_msgTaskbarCreated) {
+            /* 资源管理器重启后重新添加托盘图标 */
+            if (g_trayAdded) {
+                g_trayAdded = FALSE;
+                TrayAdd();
+            }
+            return 0;
+        }
+        break;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
@@ -1686,11 +2627,25 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int nShow)
     INITCOMMONCONTROLSEX ic;
     MSG msg;
     HWND hwnd;
+    HANDLE mutex;
     MONITORINFO mi;
-    int w, h;
+    int w, h, u;
     (void)hPrev;
-    (void)cmdLine;
     g_inst = hInst;
+    g_trayMode = cmdLine && ContainsI(cmdLine, L"/tray");
+
+    /* 只运行一个实例：已经在运行（比如在托盘里）就把它的窗口显示出来 */
+    mutex = CreateMutexW(NULL, TRUE, L"Local\\StartupManager_SingleInstance");
+    if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND other = FindWindowW(L"StartupManagerWnd", NULL);
+        if (other && !g_trayMode) {
+            AllowSetForegroundWindow(ASFW_ANY);
+            PostMessageW(other, WM_APP_SHOW, 0, 0);
+        }
+        CloseHandle(mutex);
+        return 0;
+    }
+
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     ic.dwSize = sizeof(ic);
     ic.dwICC = ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES | ICC_BAR_CLASSES | ICC_STANDARD_CLASSES;
@@ -1700,6 +2655,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int nShow)
     ExpandEnvironmentStringsW(L"%ProgramFiles%", g_pf, MAX_PATH);
     ExpandEnvironmentStringsW(L"%ProgramFiles(x86)%", g_pf86, MAX_PATH);
     GetModuleFileNameW(NULL, g_selfExe, MAX_PATH);
+    InitRoots();
+    LoadRules();
+
+    if (g_trayMode && g_nrules == 0) {
+        /* 后台模式但没有需要监视的软件，直接退出 */
+        CoUninitialize();
+        if (mutex) CloseHandle(mutex);
+        return 0;
+    }
 
     memset(&wc, 0, sizeof(wc));
     wc.cbSize = sizeof(wc);
@@ -1726,18 +2690,31 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int nShow)
         if (h > mh) h = mh;
         SetWindowPos(hwnd, NULL, mi.rcWork.left + (mw - w) / 2, mi.rcWork.top + (mh - h) / 2, w, h, SWP_NOZORDER);
     }
-    ShowWindow(hwnd, nShow);
-    UpdateWindow(hwnd);
-    PostMessageW(hwnd, WM_APP_LOAD, 0, 0);
+
+    g_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    if (g_msgTaskbarCreated) ChangeWindowMessageFilterEx(hwnd, g_msgTaskbarCreated, MSGFLT_ALLOW, NULL);
+    ChangeWindowMessageFilterEx(hwnd, WM_APP_SHOW, MSGFLT_ALLOW, NULL);
+    SetTimer(hwnd, IDT_POLL, 2000, NULL);
+    if (g_nrules > 0) TrayAdd();
+    Poll();
+
+    if (!g_trayMode) {
+        ShowWindow(hwnd, nShow);
+        UpdateWindow(hwnd);
+        g_uiLoaded = TRUE;
+        PostMessageW(hwnd, WM_APP_LOAD, 0, 0);
+    }
 
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
-        if (IsDialogMessageW(hwnd, &msg)) continue;
+        if (IsWindowVisible(hwnd) && IsDialogMessageW(hwnd, &msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    FreeRows(&g_rows[0]);
-    FreeRows(&g_rows[1]);
+    for (u = 0; u < NTABS; u++) FreeRows(&g_rows[u]);
     FreeStartups();
+    for (u = 0; u < g_nrules; u++) RuleFree(&g_rules[u]);
+    free(g_rules);
     CoUninitialize();
+    if (mutex) CloseHandle(mutex);
     return (int)msg.wParam;
 }
