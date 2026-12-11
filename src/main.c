@@ -1370,7 +1370,7 @@ static BOOL StopSvcsInPid(DWORD pid)
     DWORD need = 0, cnt = 0, res = 0, i;
     BYTE *b;
     HANDLE h;
-    BOOL gone = FALSE;
+    BOOL gone = FALSE, sent = FALSE;
     if (!scm) return FALSE;
     EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_ACTIVE, NULL, 0, &need, &cnt, &res, NULL);
     b = (BYTE *)malloc(need + 4096);
@@ -1383,13 +1383,14 @@ static BOOL StopSvcsInPid(DWORD pid)
             if (es[i].ServiceStatusProcess.dwProcessId != pid) continue;
             s = OpenServiceW(scm, es[i].lpServiceName, SERVICE_STOP);
             if (s) {
-                ControlService(s, SERVICE_CONTROL_STOP, &ss);
+                if (ControlService(s, SERVICE_CONTROL_STOP, &ss)) sent = TRUE;
                 CloseServiceHandle(s);
             }
         }
     }
     free(b);
     CloseServiceHandle(scm);
+    if (!sent) return FALSE;  /* 服务停不了（比如受保护），不用等 */
     h = OpenProcess(SYNCHRONIZE, FALSE, pid);
     if (!h) return TRUE;
     gone = WaitForSingleObject(h, 4000) == WAIT_OBJECT_0;
@@ -1397,11 +1398,51 @@ static BOOL StopSvcsInPid(DWORD pid)
     return gone;
 }
 
+/* 应用包的文件夹名带版本号（WindowsApps\名称_版本_架构__发行商ID），更新或重装后会变。
+   这里取出“名称|发行商ID”，用来认出同一个软件。 */
+static BOOL PkgId(const WCHAR *path, WCHAR *out, int cch)
+{
+    const WCHAR *p, *seg, *end, *u1, *u2;
+    WCHAR buf[MAX_PATH];
+    size_t n;
+    if (!path) return FALSE;
+    for (p = path; *p; p++)
+        if (!_wcsnicmp(p, L"\\WindowsApps\\", 13)) break;
+    if (!*p) return FALSE;
+    seg = p + 13;
+    end = wcschr(seg, L'\\');
+    n = end ? (size_t)(end - seg) : wcslen(seg);
+    if (!n || n >= MAX_PATH) return FALSE;
+    wmemcpy(buf, seg, n);
+    buf[n] = 0;
+    u1 = wcschr(buf, L'_');
+    u2 = wcsrchr(buf, L'_');
+    if (!u1 || !u2 || u1 == u2 || !u2[1]) return FALSE;
+    swprintf_s(out, cch, L"%.*ls|%ls", (int)(u1 - buf), buf, u2 + 1);
+    return TRUE;
+}
+
+/* 两个软件文件夹是不是同一个软件（应用包忽略版本号） */
+static BOOL SameDir(const WCHAR *a, const WCHAR *b)
+{
+    WCHAR ka[MAX_PATH], kb[MAX_PATH];
+    if (PkgId(a, ka, MAX_PATH) && PkgId(b, kb, MAX_PATH)) return !_wcsicmp(ka, kb);
+    return !_wcsicmp(a, b);
+}
+
+/* path 是否在软件文件夹 dir 里（应用包忽略版本号） */
+static BOOL UnderDir(const WCHAR *path, const WCHAR *dir)
+{
+    WCHAR ka[MAX_PATH], kb[MAX_PATH];
+    if (PkgId(dir, kb, MAX_PATH)) return PkgId(path, ka, MAX_PATH) && !_wcsicmp(ka, kb);
+    return IsUnder(path, dir);
+}
+
 static Rule *RuleFind(const WCHAR *dir)
 {
     int i;
     for (i = 0; i < g_nrules; i++)
-        if (!_wcsicmp(g_rules[i].dir, dir)) return &g_rules[i];
+        if (SameDir(g_rules[i].dir, dir)) return &g_rules[i];
     return NULL;
 }
 
@@ -1466,26 +1507,28 @@ static BOOL SaveRule(const WCHAR *dir, const WCHAR *mainExe, const WCHAR *name)
     return TRUE;
 }
 
+/* 删除这个软件的所有规则（同一个应用包的旧版本规则也一起删掉） */
 static void DeleteRule(const WCHAR *dir)
 {
-    HKEY k;
+    HKEY k = NULL;
     int i;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, CLEAN_KEY, 0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) {
-        RegDeleteValueW(k, dir);
-        RegCloseKey(k);
-    }
-    for (i = 0; i < g_nrules; i++) {
-        if (_wcsicmp(g_rules[i].dir, dir)) continue;
+    RegOpenKeyExW(HKEY_CURRENT_USER, CLEAN_KEY, 0, KEY_SET_VALUE, &k);
+    for (i = 0; i < g_nrules;) {
+        if (!SameDir(g_rules[i].dir, dir)) { i++; continue; }
+        if (k) RegDeleteValueW(k, g_rules[i].dir);
         RuleFree(&g_rules[i]);
         memmove(&g_rules[i], &g_rules[i + 1], (g_nrules - i - 1) * sizeof(Rule));
         g_nrules--;
-        break;
+    }
+    if (k) {
+        RegDeleteValueW(k, dir);
+        RegCloseKey(k);
     }
 }
 
 static BOOL InDir(const PInfo *p, const WCHAR *dir)
 {
-    return IsUnder(p->path, dir) || (p->pkg[0] && IsUnder(p->pkg, dir));
+    return UnderDir(p->path, dir) || (p->pkg[0] && UnderDir(p->pkg, dir));
 }
 
 static BOOL IsMainProc(const Rule *r, const PInfo *p)
@@ -1875,7 +1918,7 @@ static void BuildGroups(void)
 
     /* 3. 生成列表 */
     for (j = 0; j < ng; j++) {
-        WCHAR exes[1024] = L"|", sum[400] = L"", mainExe[MAX_PATH] = L"";
+        WCHAR exes[1024] = L"|", picks[1024] = L"|", sum[400] = L"", mainExe[MAX_PATH] = L"";
         int cnt = 0, bestScore = -1, nsv = 0;
         BOOL anyWin = FALSE;
         Rule *ru;
@@ -1884,24 +1927,32 @@ static void BuildGroups(void)
         for (i = 0; i < n; i++) {
             WCHAR tag[MAX_PATH + 2];
             int root = 1, k, sc;
+            BOOL isv;
             if (gi[i] != j) continue;
             cnt++;
             if (P[i].win) anyWin = TRUE;
-            if (IsSvcPid(P[i].pid, svc, ns)) nsv++;
+            isv = IsSvcPid(P[i].pid, svc, ns);
+            if (isv) nsv++;
             swprintf_s(tag, MAX_PATH + 2, L"|%ls|", P[i].name);
             if (!ContainsI(exes, tag) && wcslen(exes) + wcslen(P[i].name) + 2 < 1024) {
                 wcscat_s(exes, 1024, P[i].name);
                 wcscat_s(exes, 1024, L"|");
             }
+            /* 服务一直在后台运行、不会“退出”，不能当主程序 */
+            if (!isv && !ContainsI(picks, tag) && wcslen(picks) + wcslen(P[i].name) + 2 < 1024) {
+                wcscat_s(picks, 1024, P[i].name);
+                wcscat_s(picks, 1024, L"|");
+            }
             for (k = 0; k < n; k++)
                 if (gi[k] == j && P[k].pid == P[i].ppid && P[k].ct && P[k].ct <= P[i].ct) { root = 0; break; }
-            sc = root * 2 + (P[i].win ? 4 : 0);
+            sc = isv ? -1 : root * 2 + (P[i].win ? 4 : 0);
             if (sc > bestScore) {
                 bestScore = sc;
                 lstrcpynW(mainExe, P[i].name, MAX_PATH);
             }
         }
         if (!cnt) continue;
+        if (!mainExe[0]) lstrcpynW(mainExe, L"—", MAX_PATH);
         {
             WCHAR tmp[1024], *ctx = NULL, *tok;
             lstrcpynW(tmp, exes, 1024);
@@ -1923,7 +1974,7 @@ static void BuildGroups(void)
         r->name = Dup(G[j].name);
         r->key = Dup(G[j].dir);
         r->path = Dup(G[j].dir);
-        r->dir = Dup(exes);
+        r->dir = Dup(picks);
         r->aux = cnt;
         r->on = ru != NULL;
         r->grp = anyWin ? 3 : 2;
@@ -1939,7 +1990,7 @@ static void BuildGroups(void)
         Row *r;
         BOOL found = FALSE;
         for (i = 0; i < rs->n; i++)
-            if (!_wcsicmp(rs->r[i].key, g_rules[j].dir)) { found = TRUE; break; }
+            if (SameDir(rs->r[i].key, g_rules[j].dir)) { found = TRUE; break; }
         if (found) continue;
         r = AddRow(rs);
         if (!r) break;
