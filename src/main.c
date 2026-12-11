@@ -787,6 +787,85 @@ static WCHAR *TaskStatus(BOOL on, int trig)
                (trig & 1) && (trig & 2) ? L"开机和登录时" : (trig & 1) ? L"开机时" : L"登录时");
 }
 
+/* 服务的启动方式存在 HKLM\SYSTEM\CurrentControlSet\Services\<服务名>\Start（2 自动，3 手动）。
+   受保护的服务改不了启动方式时，可以直接改这里，重启电脑后生效。 */
+static const WCHAR *MANUAL_KEY = L"Software\\StartupManager\\ManualServices";
+
+static HKEY OpenSvcKey(const WCHAR *name, REGSAM sam)
+{
+    WCHAR path[400];
+    HKEY k;
+    swprintf_s(path, 400, L"SYSTEM\\CurrentControlSet\\Services\\%ls", name);
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, sam | KEY_WOW64_64KEY, &k) != ERROR_SUCCESS) return NULL;
+    return k;
+}
+
+static BOOL RegSvcStart(const WCHAR *name, DWORD *start)
+{
+    HKEY k = OpenSvcKey(name, KEY_QUERY_VALUE);
+    DWORD v = 0, cb = sizeof(v);
+    BOOL ok;
+    if (!k) return FALSE;
+    ok = RegQueryValueExW(k, L"Start", NULL, NULL, (BYTE *)&v, &cb) == ERROR_SUCCESS;
+    RegCloseKey(k);
+    if (ok) *start = v;
+    return ok;
+}
+
+static LONG RegSvcSetStart(const WCHAR *name, DWORD start)
+{
+    HKEY k = OpenSvcKey(name, KEY_SET_VALUE);
+    LONG r;
+    if (!k) return ERROR_ACCESS_DENIED;
+    r = RegSetValueExW(k, L"Start", 0, REG_DWORD, (const BYTE *)&start, sizeof(start));
+    RegCloseKey(k);
+    return r;
+}
+
+static BOOL RegSvcWritable(const WCHAR *name)
+{
+    HKEY k = OpenSvcKey(name, KEY_SET_VALUE);
+    if (!k) return FALSE;
+    RegCloseKey(k);
+    return TRUE;
+}
+
+/* 记住用户改成“手动”的受保护服务；软件更新后被改回“自动”时自动改回来 */
+static void RememberManual(const WCHAR *name, BOOL manual)
+{
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, MANUAL_KEY, 0, NULL, 0, KEY_SET_VALUE, NULL, &k, NULL) != ERROR_SUCCESS) return;
+    if (manual) {
+        DWORD one = 1;
+        RegSetValueExW(k, name, 0, REG_DWORD, (const BYTE *)&one, sizeof(one));
+    } else {
+        RegDeleteValueW(k, name);
+    }
+    RegCloseKey(k);
+}
+
+static void LogLine(const WCHAR *fmt, ...);
+
+static void EnforceManual(void)
+{
+    HKEY k;
+    DWORD i;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, MANUAL_KEY, 0, KEY_READ, &k) != ERROR_SUCCESS) return;
+    for (i = 0; i < 500; i++) {
+        WCHAR nm[300];
+        DWORD nl = 300, start = 0;
+        LONG r = RegEnumValueW(k, i, nm, &nl, NULL, NULL, NULL, NULL);
+        if (r == ERROR_NO_MORE_ITEMS) break;
+        if (r != ERROR_SUCCESS) continue;
+        if (RegSvcStart(nm, &start) && start == SERVICE_AUTO_START) {
+            r = RegSvcSetStart(nm, SERVICE_DEMAND_START);
+            LogLine(r == ERROR_SUCCESS ? L"服务 %ls 的启动方式被改回了“自动”（可能是软件更新），已重新改为“手动”"
+                                       : L"服务 %ls 的启动方式被改回了“自动”，改回“手动”失败", nm);
+        }
+    }
+    RegCloseKey(k);
+}
+
 static void LoadServices(Rows *rs, DWORD **pids, int *npids)
 {
     SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_ENUMERATE_SERVICE | SC_MANAGER_CONNECT);
@@ -867,6 +946,16 @@ static void LoadServices(Rows *rs, DWORD **pids, int *npids)
         if (userInst) {
             r->lock = 2;
             text = Fmt(L"按登录用户自动创建的服务实例，不能单独更改。%ls", desc ? desc : L"");
+        } else if (prot && !isSys && RegSvcWritable(es[i].lpServiceName)) {
+            /* 受保护、但注册表可以改：直接改注册表里的启动方式，重启后生效 */
+            DWORD rs2 = start;
+            RegSvcStart(es[i].lpServiceName, &rs2);
+            r->grp = 1;
+            r->lock = 0;
+            r->on = rs2 == SERVICE_AUTO_START || rs2 == SERVICE_BOOT_START || rs2 == SERVICE_SYSTEM_START;
+            SetStr(&r->c3, SvcStatus(running, rs2, rs2 == SERVICE_AUTO_START && delayed));
+            text = Fmt(L"受 Windows 保护的服务，程序会直接修改注册表里的启动方式（重启电脑后生效）。改成手动后，软件需要时会自己启动它；软件更新后如果被改回自动，程序会自动改回手动。%ls",
+                       desc ? desc : L"");
         } else if (prot && bin && ContainsI(bin, L"\\WindowsApps\\")) {
             r->lock = 2;
             text = Fmt(L"应用商店应用自带的服务，受 Windows 保护，管理员也不能修改它的启动方式；只有卸载这个应用才能去掉它。%ls",
@@ -2247,10 +2336,23 @@ static void ShowMain(void)
 /* ------------------------------------------------------------------ */
 /* 修改操作                                                            */
 /* ------------------------------------------------------------------ */
-static BOOL SetSvc(const WCHAR *name, BOOL on)
+static BOOL SetSvc(const WCHAR *name, BOOL on, BOOL regmode)
 {
     SC_HANDLE scm, h;
     BOOL ok;
+    if (regmode) {
+        LONG r = RegSvcSetStart(name, on ? SERVICE_AUTO_START : SERVICE_DEMAND_START);
+        if (r != ERROR_SUCCESS) {
+            ErrBox(L"无法修改注册表里这个服务的启动方式。", (DWORD)r);
+            return FALSE;
+        }
+        RememberManual(name, !on);
+        LogLine(L"服务 %ls 的启动方式已在注册表里改为“%ls”", name, on ? L"自动" : L"手动");
+        MessageBoxW(g_hwnd, on ? L"已改为开机自动启动，重启电脑后生效。"
+                               : L"已改为手动启动，重启电脑后生效。\n\n以后开机时它不会自己启动，软件需要时会自己把它启动起来。软件更新后如果被改回自动，本程序会自动改回手动。",
+                    APP_TITLE, MB_OK | MB_ICONINFORMATION);
+        return TRUE;
+    }
     scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
     if (!scm) { ErrBox(L"无法打开服务管理器。", GetLastError()); return FALSE; }
     h = OpenServiceW(scm, name, SERVICE_CHANGE_CONFIG);
@@ -2328,7 +2430,7 @@ static BOOL Apply(Row *r, BOOL want)
     }
     switch (r->kind) {
     case K_SERVICE:
-        return SetSvc(r->key, want);
+        return SetSvc(r->key, want, r->grp == 1);
     case K_TASK:
         return SetTask(r->key, want);
     case K_GROUP:
@@ -2825,7 +2927,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         return 0;
     case WM_TIMER:
-        if (wp == IDT_POLL) Poll();
+        if (wp == IDT_POLL) {
+            static int ticks;
+            Poll();
+            if (++ticks >= 300) {  /* 每 10 分钟检查一次 */
+                ticks = 0;
+                EnforceManual();
+            }
+        }
         return 0;
     case WM_CLOSE:
         if (g_nrules > 0) {
@@ -3005,6 +3114,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int nShow)
     if (g_msgTaskbarCreated) ChangeWindowMessageFilterEx(hwnd, g_msgTaskbarCreated, MSGFLT_ALLOW, NULL);
     ChangeWindowMessageFilterEx(hwnd, WM_APP_SHOW, MSGFLT_ALLOW, NULL);
     SetTimer(hwnd, IDT_POLL, 2000, NULL);
+    EnforceManual();
+    /* 已设置开机后台运行：更新成当前这个程序的位置（换版本、挪位置后也不会失效） */
+    if (!g_trayMode && BgTaskExists()) BgTaskSet(TRUE);
     if (g_nrules > 0) TrayAdd();
     Poll();
 
