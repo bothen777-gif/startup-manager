@@ -1180,6 +1180,7 @@ typedef struct {
     DWORD *tpid;                /* 主程序启动过的子进程（PID + 创建时间） */
     ULONGLONG *tct;
     int nt, ct;
+    int passes;                 /* 已经清理了几轮（退出后清理两轮） */
 } Rule;
 
 static Rule *g_rules;
@@ -1197,6 +1198,67 @@ typedef struct {
 static WCHAR g_roots[24][MAX_PATH];
 static int g_nroots;
 static NOTIFYICONDATAW g_nid;
+static WCHAR g_logPath[MAX_PATH];
+
+/* 清理记录：%LOCALAPPDATA%\StartupManager\清理记录.txt */
+static void InitLog(void)
+{
+    WCHAR dir[MAX_PATH];
+    if (FAILED(SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, dir))) return;
+    PathAppendW(dir, L"StartupManager");
+    CreateDirectoryW(dir, NULL);
+    PathCombineW(g_logPath, dir, L"清理记录.txt");
+}
+
+static void LogLine(const WCHAR *fmt, ...)
+{
+    WCHAR buf[2048], line[2200];
+    char u8[6600];
+    SYSTEMTIME st;
+    va_list ap;
+    HANDLE h;
+    int n;
+    DWORD wr;
+    if (!g_logPath[0]) return;
+    va_start(ap, fmt);
+    _vsnwprintf_s(buf, 2048, _TRUNCATE, fmt, ap);
+    va_end(ap);
+    GetLocalTime(&st);
+    swprintf_s(line, 2200, L"%04d-%02d-%02d %02d:%02d:%02d  %ls\r\n",
+               st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, buf);
+    n = WideCharToMultiByte(CP_UTF8, 0, line, -1, u8, sizeof(u8), NULL, NULL);
+    if (n <= 1) return;
+    h = CreateFileW(g_logPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    if (GetFileSize(h, NULL) == 0) {
+        static const BYTE bom[3] = {0xEF, 0xBB, 0xBF};
+        WriteFile(h, bom, 3, &wr, NULL);
+    }
+    WriteFile(h, u8, (DWORD)(n - 1), &wr, NULL);
+    CloseHandle(h);
+}
+
+static void ErrText(DWORD err, WCHAR *out, int cch)
+{
+    size_t n;
+    out[0] = 0;
+    FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, err, 0, out, cch, NULL);
+    n = wcslen(out);
+    while (n && (out[n - 1] == L'\r' || out[n - 1] == L'\n' || out[n - 1] == L' ')) out[--n] = 0;
+}
+
+/* 管理员的“调试”权限：可以结束以系统身份运行的第三方进程 */
+static void EnableDebugPriv(void)
+{
+    HANDLE tok;
+    TOKEN_PRIVILEGES tp;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) return;
+    tp.PrivilegeCount = 1;
+    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    if (LookupPrivilegeValueW(NULL, SE_DEBUG_NAME, &tp.Privileges[0].Luid))
+        AdjustTokenPrivileges(tok, FALSE, &tp, sizeof(tp), NULL, NULL);
+    CloseHandle(tok);
+}
 
 static void InitRoots(void)
 {
@@ -1363,38 +1425,57 @@ static BOOL IsSvcPid(DWORD pid, const DWORD *svc, int nsvc)
     return FALSE;
 }
 
-/* 先正常停止这个进程里运行的服务，等它退出；成功返回 TRUE */
-static BOOL StopSvcsInPid(DWORD pid)
+/* 用“停止服务”的正常方式停止这个进程里运行的服务，等它退出；成功返回 TRUE。
+   不强制结束服务进程：强制结束会被 Windows 当成服务崩溃，可能被自动重启。 */
+static BOOL StopSvcsInPid(DWORD pid, const WCHAR *exe)
 {
     SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_ENUMERATE_SERVICE | SC_MANAGER_CONNECT);
     DWORD need = 0, cnt = 0, res = 0, i;
     BYTE *b;
     HANDLE h;
     BOOL gone = FALSE, sent = FALSE;
-    if (!scm) return FALSE;
+    WCHAR et[300];
+    if (!scm) {
+        ErrText(GetLastError(), et, 300);
+        LogLine(L"    无法打开服务管理器：%ls", et);
+        return FALSE;
+    }
     EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_ACTIVE, NULL, 0, &need, &cnt, &res, NULL);
     b = (BYTE *)malloc(need + 4096);
     res = 0;
     if (b && EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_ACTIVE, b, need + 4096, &need, &cnt, &res, NULL)) {
         ENUM_SERVICE_STATUS_PROCESSW *es = (ENUM_SERVICE_STATUS_PROCESSW *)b;
         for (i = 0; i < cnt; i++) {
-            SC_HANDLE s;
+            SC_HANDLE sv;
             SERVICE_STATUS ss;
+            DWORD err;
             if (es[i].ServiceStatusProcess.dwProcessId != pid) continue;
-            s = OpenServiceW(scm, es[i].lpServiceName, SERVICE_STOP);
-            if (s) {
-                if (ControlService(s, SERVICE_CONTROL_STOP, &ss)) sent = TRUE;
-                CloseServiceHandle(s);
+            sv = OpenServiceW(scm, es[i].lpServiceName, SERVICE_STOP | SERVICE_QUERY_STATUS);
+            if (!sv) {
+                err = GetLastError();
+                ErrText(err, et, 300);
+                LogLine(L"    停止服务 %ls（%ls，PID %lu）失败：无法打开服务，错误 %lu %ls", es[i].lpServiceName, exe, pid, err, et);
+                continue;
             }
+            if (ControlService(sv, SERVICE_CONTROL_STOP, &ss)) {
+                sent = TRUE;
+                LogLine(L"    已发送停止命令：服务 %ls（%ls，PID %lu）", es[i].lpServiceName, exe, pid);
+            } else {
+                err = GetLastError();
+                ErrText(err, et, 300);
+                LogLine(L"    停止服务 %ls（%ls，PID %lu）失败：错误 %lu %ls", es[i].lpServiceName, exe, pid, err, et);
+            }
+            CloseServiceHandle(sv);
         }
     }
     free(b);
     CloseServiceHandle(scm);
-    if (!sent) return FALSE;  /* 服务停不了（比如受保护），不用等 */
+    if (!sent) return FALSE;
     h = OpenProcess(SYNCHRONIZE, FALSE, pid);
     if (!h) return TRUE;
-    gone = WaitForSingleObject(h, 4000) == WAIT_OBJECT_0;
+    gone = WaitForSingleObject(h, 10000) == WAIT_OBJECT_0;
     CloseHandle(h);
+    LogLine(gone ? L"    %ls（PID %lu）已退出" : L"    %ls（PID %lu）10 秒内没有退出", exe, pid);
     return gone;
 }
 
@@ -1616,22 +1697,33 @@ static int RuleLeftovers(const Rule *r, const PInfo *P, int n)
     return c;
 }
 
-/* 结束残留进程，返回结束的个数 */
-static int RuleClean(Rule *r, const PInfo *P, int n, WCHAR *names, int cch)
+/* 结束残留进程，返回结束的个数；*fail 返回结束不了的个数 */
+static int RuleClean(Rule *r, const PInfo *P, int n, WCHAR *names, int cch, int *fail)
 {
     DWORD *svc = NULL;
-    int ns = SvcPids(&svc), i, killed = 0;
+    int ns = SvcPids(&svc), i, killed = 0, bad = 0;
     names[0] = 0;
     for (i = 0; i < n; i++) {
-        HANDLE h;
         BOOL done = FALSE;
         if (!RuleHit(r, &P[i]) || !Killable(&P[i], svc, ns)) continue;
-        /* 服务：先正常停止，停不下来再强制结束 */
-        if (IsSvcPid(P[i].pid, svc, ns)) done = StopSvcsInPid(P[i].pid);
-        if (!done) {
-            h = OpenProcess(PROCESS_TERMINATE, FALSE, P[i].pid);
-            if (h) {
+        if (IsSvcPid(P[i].pid, svc, ns)) {
+            done = StopSvcsInPid(P[i].pid, P[i].name);
+        } else {
+            HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, P[i].pid);
+            WCHAR et[300];
+            if (!h) {
+                DWORD err = GetLastError();
+                ErrText(err, et, 300);
+                LogLine(L"    结束 %ls（PID %lu）失败：无法打开进程，错误 %lu %ls", P[i].name, P[i].pid, err, et);
+            } else {
                 done = TerminateProcess(h, 1);
+                if (done) {
+                    LogLine(L"    已结束 %ls（PID %lu）", P[i].name, P[i].pid);
+                } else {
+                    DWORD err = GetLastError();
+                    ErrText(err, et, 300);
+                    LogLine(L"    结束 %ls（PID %lu）失败：错误 %lu %ls", P[i].name, P[i].pid, err, et);
+                }
                 CloseHandle(h);
             }
         }
@@ -1641,10 +1733,13 @@ static int RuleClean(Rule *r, const PInfo *P, int n, WCHAR *names, int cch)
                 if (names[0]) wcscat_s(names, cch, L"、");
                 wcscat_s(names, cch, P[i].name);
             }
+        } else {
+            bad++;
         }
     }
     free(svc);
     r->nt = 0;
+    if (fail) *fail = bad;
     return killed;
 }
 
@@ -1700,17 +1795,32 @@ static void Poll(void)
         if (RuleMainRunning(r, P, n)) {
             r->running = TRUE;
             r->pending = 0;
+            r->passes = 0;
             RuleTrack(r, P, n);
         } else if (r->running) {
             r->running = FALSE;
             r->pending = GetTickCount();
             if (!r->pending) r->pending = 1;
+            r->passes = 0;
+            LogLine(L"“%ls”的主程序 %ls 已退出，3 秒后清理残留进程", r->name, r->mainExe);
         } else if (r->pending && GetTickCount() - r->pending >= 3000) {
             WCHAR names[300];
-            int k = RuleClean(r, P, n, names, 300);
-            r->pending = 0;
-            if (k > 0) {
-                WCHAR *m = Fmt(L"“%ls”已退出，已结束 %d 个残留进程：%ls", r->name, k, names);
+            int fail = 0, k;
+            LogLine(L"第 %d 轮清理“%ls”：", r->passes + 1, r->name);
+            k = RuleClean(r, P, n, names, 300, &fail);
+            LogLine(L"    本轮结束 %d 个，失败 %d 个", k, fail);
+            r->passes++;
+            /* 清理两轮：第二轮隔 3 秒，把又冒出来的进程也清掉 */
+            if (r->passes < 2) {
+                r->pending = GetTickCount();
+                if (!r->pending) r->pending = 1;
+            } else {
+                r->pending = 0;
+                r->passes = 0;
+            }
+            if (k > 0 || fail > 0) {
+                WCHAR *m = fail ? Fmt(L"“%ls”已退出：结束了 %d 个残留进程，%d 个结束不了。右键托盘图标可以查看清理记录。", r->name, k, fail)
+                                : Fmt(L"“%ls”已退出，已结束 %d 个残留进程：%ls", r->name, k, names);
                 Notify(L"退出清理", m);
                 free(m);
                 g_dirty[2] = TRUE;
@@ -2102,8 +2212,13 @@ static BOOL ApplyGroup(Row *r, BOOL want)
                                r->name, mainExe, left);
                 if (MessageBoxW(g_hwnd, m, APP_TITLE, MB_YESNO | MB_ICONQUESTION) == IDYES) {
                     WCHAR names[300];
-                    int k = RuleClean(nr, P, n, names, 300);
-                    WCHAR *m2 = Fmt(L"已结束 %d 个残留进程：%ls", k, names);
+                    int fail = 0, k;
+                    WCHAR *m2;
+                    LogLine(L"手动清理“%ls”：", r->name);
+                    k = RuleClean(nr, P, n, names, 300, &fail);
+                    LogLine(L"    结束 %d 个，失败 %d 个", k, fail);
+                    m2 = fail ? Fmt(L"已结束 %d 个残留进程，%d 个结束不了。\n\n原因请看清理记录（右键托盘图标 > 查看清理记录）。", k, fail)
+                              : Fmt(L"已结束 %d 个残留进程：%ls", k, names);
                     MessageBoxW(g_hwnd, m2, APP_TITLE, MB_OK | MB_ICONINFORMATION);
                     free(m2);
                     SetStr(&r->c3, Dup(L"已清理残留进程"));
@@ -2633,6 +2748,8 @@ static void TrayMenu(HWND hwnd)
     int c;
     AppendMenuW(m, MF_STRING, 1, L"打开主界面");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m, MF_STRING, 3, L"查看清理记录");
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING, 2, L"退出（停止监视）");
     SetMenuDefaultItem(m, 1, FALSE);
     GetCursorPos(&pt);
@@ -2641,6 +2758,12 @@ static void TrayMenu(HWND hwnd)
     PostMessageW(hwnd, WM_NULL, 0, 0);
     DestroyMenu(m);
     if (c == 1) ShowMain();
+    else if (c == 3) {
+        if (GetFileAttributesW(g_logPath) == INVALID_FILE_ATTRIBUTES) LogLine(L"（还没有清理记录）");
+        WCHAR *q = Fmt(L"\"%ls\"", g_logPath);
+        ShellExecuteW(hwnd, L"open", L"notepad.exe", q, NULL, SW_SHOWNORMAL);
+        free(q);
+    }
     else if (c == 2) DestroyWindow(hwnd);
 }
 
@@ -2841,6 +2964,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int nShow)
     ExpandEnvironmentStringsW(L"%ProgramFiles(x86)%", g_pf86, MAX_PATH);
     GetModuleFileNameW(NULL, g_selfExe, MAX_PATH);
     InitRoots();
+    InitLog();
+    EnableDebugPriv();
     LoadRules();
 
     if (g_trayMode && g_nrules == 0) {
