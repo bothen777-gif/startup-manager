@@ -65,6 +65,8 @@ static const GUID MY_IID_IExecAction     = {0x4c3d624d, 0xfd6b, 0x49a3, {0xb9, 0
 #define IDC_HINT    106
 #define IDC_LV2     107
 #define IDC_BG      108
+#define IDC_LOG     109
+#define IDC_QUIT    110
 #define IDT_POLL    1
 #define WM_APP_TOGGLE (WM_APP + 1)
 #define WM_APP_LOAD   (WM_APP + 2)
@@ -114,7 +116,7 @@ typedef struct { Row *r; int n, cap; } Rows;
 typedef struct { const WCHAR *exe; const WCHAR *desc; int lock; int on; } ProcInfo;
 
 static HINSTANCE g_inst;
-static HWND g_hwnd, g_tab, g_lv[NTABS], g_search, g_refresh, g_status, g_hint, g_bg;
+static HWND g_hwnd, g_tab, g_lv[NTABS], g_search, g_refresh, g_status, g_hint, g_bg, g_logBtn, g_quitBtn;
 static HFONT g_font;
 static int g_dpi = 96;
 static int g_cur = 0;
@@ -1832,9 +1834,12 @@ static int RuleClean(Rule *r, const PInfo *P, int n, WCHAR *names, int cch, int 
     return killed;
 }
 
+/* 按用户要求不在任务栏右下角显示图标：程序只作为后台进程运行 */
+#define NO_TRAY_ICON 1
+
 static void TrayAdd(void)
 {
-    if (g_trayAdded) return;
+    if (NO_TRAY_ICON || g_trayAdded) return;
     memset(&g_nid, 0, sizeof(g_nid));
     g_nid.cbSize = sizeof(g_nid);
     g_nid.hWnd = g_hwnd;
@@ -1908,7 +1913,7 @@ static void Poll(void)
                 r->passes = 0;
             }
             if (k > 0 || fail > 0) {
-                WCHAR *m = fail ? Fmt(L"“%ls”已退出：结束了 %d 个残留进程，%d 个结束不了。右键托盘图标可以查看清理记录。", r->name, k, fail)
+                WCHAR *m = fail ? Fmt(L"“%ls”已退出：结束了 %d 个残留进程，%d 个结束不了。打开本程序，点“清理记录”可以查看原因。", r->name, k, fail)
                                 : Fmt(L"“%ls”已退出，已结束 %d 个残留进程：%ls", r->name, k, names);
                 Notify(L"退出清理", m);
                 free(m);
@@ -2306,7 +2311,7 @@ static BOOL ApplyGroup(Row *r, BOOL want)
                     LogLine(L"手动清理“%ls”：", r->name);
                     k = RuleClean(nr, P, n, names, 300, &fail);
                     LogLine(L"    结束 %d 个，失败 %d 个", k, fail);
-                    m2 = fail ? Fmt(L"已结束 %d 个残留进程，%d 个结束不了。\n\n原因请看清理记录（右键托盘图标 > 查看清理记录）。", k, fail)
+                    m2 = fail ? Fmt(L"已结束 %d 个残留进程，%d 个结束不了。\n\n原因请点“清理记录”按钮查看。", k, fail)
                               : Fmt(L"已结束 %d 个残留进程：%ls", k, names);
                     MessageBoxW(g_hwnd, m2, APP_TITLE, MB_OK | MB_ICONINFORMATION);
                     free(m2);
@@ -2568,7 +2573,7 @@ static void UpdateStatus(void)
         for (i = 0; i < rs->n; i++)
             if (!rs->r[i].on && rs->r[i].grp == 2) bgOnly++;
         swprintf_s(b, 600, L"共 %d 个软件：已开启退出清理 %d 个，没有窗口只在后台运行 %d 个。%lsWindows 自身的核心进程不会被结束。",
-                   rs->n, on, bgOnly, g_nrules ? L"关闭窗口后程序会在托盘里继续监视。" : L"");
+                   rs->n, on, bgOnly, g_nrules ? L"关闭窗口后程序会在后台继续监视（再次双击程序即可打开）。" : L"");
     }
     SendMessageW(g_status, SB_SETTEXTW, 0, (LPARAM)b);
 }
@@ -2641,6 +2646,8 @@ static void SwitchTab(int t)
     g_cur = t;
     for (u = 0; u < NTABS; u++) ShowWindow(g_lv[u], u == t ? SW_SHOW : SW_HIDE);
     ShowWindow(g_bg, t == 2 ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_logBtn, t == 2 ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_quitBtn, t == 2 ? SW_SHOW : SW_HIDE);
     SetWindowTextW(g_hint, t == 0 ? L"勾选 = 开机启动，取消勾选 = 开机不启动。开机启动的软件排在前面。"
                          : t == 1 ? L"包括系统服务、启动项、开机/登录时运行的计划任务和正在运行的进程。请先看“说明”列。"
                          : L"“没有窗口、只在后台运行”一组就是可能有残留进程的软件。勾选后会结束残留进程，以后自动清理。");
@@ -2766,7 +2773,7 @@ static void ShowDetails(int t, int i)
 static void MakeFont(void)
 {
     NONCLIENTMETRICSW m;
-    HWND kids[9];
+    HWND kids[11];
     int i;
     memset(&m, 0, sizeof(m));
     m.cbSize = sizeof(m);
@@ -2777,7 +2784,8 @@ static void MakeFont(void)
         g_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
     kids[0] = g_tab; kids[1] = g_lv[0]; kids[2] = g_lv[1]; kids[3] = g_lv[2]; kids[4] = g_search;
     kids[5] = g_refresh; kids[6] = g_status; kids[7] = g_hint; kids[8] = g_bg;
-    for (i = 0; i < 9; i++)
+    kids[9] = g_logBtn; kids[10] = g_quitBtn;
+    for (i = 0; i < 11; i++)
         if (kids[i]) SendMessageW(kids[i], WM_SETFONT, (WPARAM)g_font, TRUE);
 }
 
@@ -2796,6 +2804,11 @@ static void Layout(void)
     MoveWindow(g_refresh, m + S(268), m, S(90), eh, TRUE);
     hx = m + S(372);
     hr = rc.right - m;
+    if (g_cur == 2) {
+        MoveWindow(g_logBtn, m + S(366), m, S(90), eh, TRUE);
+        MoveWindow(g_quitBtn, m + S(464), m, S(90), eh, TRUE);
+        hx = m + S(568);
+    }
     if (g_cur == 2) {
         int bw = S(300);
         MoveWindow(g_bg, hr - bw, m, bw, eh, TRUE);
@@ -2893,6 +2906,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                                     0, 0, 0, 0, hwnd, (HMENU)IDC_REFRESH, g_inst, NULL);
         g_hint = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_ENDELLIPSIS | SS_NOPREFIX,
                                  0, 0, 0, 0, hwnd, (HMENU)IDC_HINT, g_inst, NULL);
+        g_logBtn = CreateWindowExW(0, L"BUTTON", L"清理记录", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
+                                   0, 0, 0, 0, hwnd, (HMENU)IDC_LOG, g_inst, NULL);
+        g_quitBtn = CreateWindowExW(0, L"BUTTON", L"退出后台", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
+                                    0, 0, 0, 0, hwnd, (HMENU)IDC_QUIT, g_inst, NULL);
         g_bg = CreateWindowExW(0, L"BUTTON", L"开机后自动在后台运行（退出清理需要）",
                                WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
                                0, 0, 0, 0, hwnd, (HMENU)IDC_BG, g_inst, NULL);
@@ -2938,12 +2955,21 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_CLOSE:
         if (g_nrules > 0) {
-            ShowWindow(hwnd, SW_HIDE);
-            TrayAdd();
-            if (!g_balloonShown) {
-                g_balloonShown = TRUE;
-                Notify(APP_TITLE, L"程序在托盘里继续监视软件退出、清理残留进程。双击托盘图标打开，右键可以退出。");
+            HKEY k;
+            DWORD shown = 0, cb = sizeof(shown);
+            if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\StartupManager", 0, NULL, 0, KEY_READ | KEY_SET_VALUE, NULL, &k, NULL) == ERROR_SUCCESS) {
+                RegQueryValueExW(k, L"HideTipShown", NULL, NULL, (BYTE *)&shown, &cb);
+                if (!shown) {
+                    DWORD one = 1;
+                    MessageBoxW(hwnd, L"窗口关闭后，程序会作为后台进程继续运行，监视软件退出并清理残留进程。\n\n"
+                                      L"要再次打开窗口，双击本程序即可。\n"
+                                      L"要彻底退出，打开窗口后在“软件退出清理”页点“退出后台”。\n\n（这个提示只显示一次。）",
+                                APP_TITLE, MB_OK | MB_ICONINFORMATION);
+                    RegSetValueExW(k, L"HideTipShown", 0, REG_DWORD, (const BYTE *)&one, sizeof(one));
+                }
+                RegCloseKey(k);
             }
+            ShowWindow(hwnd, SW_HIDE);
             return 0;
         }
         break;
@@ -2979,6 +3005,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_COMMAND:
         if (LOWORD(wp) == IDC_REFRESH && HIWORD(wp) == BN_CLICKED) {
             RefreshAll();
+            return 0;
+        }
+        if (LOWORD(wp) == IDC_LOG && HIWORD(wp) == BN_CLICKED) {
+            WCHAR *q;
+            if (GetFileAttributesW(g_logPath) == INVALID_FILE_ATTRIBUTES) LogLine(L"（还没有清理记录）");
+            q = Fmt(L"\"%ls\"", g_logPath);
+            ShellExecuteW(hwnd, L"open", L"notepad.exe", q, NULL, SW_SHOWNORMAL);
+            free(q);
+            return 0;
+        }
+        if (LOWORD(wp) == IDC_QUIT && HIWORD(wp) == BN_CLICKED) {
+            if (MessageBoxW(hwnd, L"退出后，软件退出清理会停止工作，直到下次开机（已勾选“开机后自动在后台运行”时）或你再次打开本程序。\n\n确定要退出吗？",
+                            APP_TITLE, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES)
+                DestroyWindow(hwnd);
             return 0;
         }
         if (LOWORD(wp) == IDC_BG && HIWORD(wp) == BN_CLICKED) {
