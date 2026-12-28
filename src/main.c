@@ -1876,6 +1876,73 @@ static void Notify(const WCHAR *title, const WCHAR *text)
     Shell_NotifyIconW(NIM_MODIFY, &n);
 }
 
+/* 删掉“主程序是服务”的规则：服务会被软件自己停下又重启，被当成“退出”就会误杀正在用的软件 */
+static void DropServiceRules(void)
+{
+    SC_HANDLE scm;
+    DWORD need = 0, cnt = 0, res = 0, i;
+    BYTE *b;
+    int j;
+    if (!g_nrules) return;
+    scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_ENUMERATE_SERVICE | SC_MANAGER_CONNECT);
+    if (!scm) return;
+    EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, NULL, 0, &need, &cnt, &res, NULL);
+    b = (BYTE *)malloc(need + 4096);
+    res = 0;
+    if (b && EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, b, need + 4096, &need, &cnt, &res, NULL)) {
+        ENUM_SERVICE_STATUS_PROCESSW *es = (ENUM_SERVICE_STATUS_PROCESSW *)b;
+        for (i = 0; i < cnt; i++) {
+            SC_HANDLE h = OpenServiceW(scm, es[i].lpServiceName, SERVICE_QUERY_CONFIG);
+            DWORD n2 = 0;
+            QUERY_SERVICE_CONFIGW *qc;
+            WCHAR *exe = NULL;
+            if (!h) continue;
+            QueryServiceConfigW(h, NULL, 0, &n2);
+            qc = n2 ? (QUERY_SERVICE_CONFIGW *)malloc(n2) : NULL;
+            if (qc && QueryServiceConfigW(h, qc, n2, &n2) && qc->lpBinaryPathName) exe = CmdToExe(qc->lpBinaryPathName);
+            free(qc);
+            CloseServiceHandle(h);
+            if (!exe) continue;
+            for (j = 0; j < g_nrules;) {
+                Rule *r = &g_rules[j];
+                if (!_wcsicmp(PathFindFileNameW(exe), r->mainExe) && UnderDir(exe, r->dir)) {
+                    HKEY k;
+                    LogLine(L"删除了一条有问题的规则：“%ls”的主程序 %ls 是一个服务（会被软件自己停下又重启），用它当主程序会误把正在用的软件关掉",
+                            r->name, r->mainExe);
+                    if (RegOpenKeyExW(HKEY_CURRENT_USER, CLEAN_KEY, 0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) {
+                        RegDeleteValueW(k, r->dir);
+                        RegCloseKey(k);
+                    }
+                    RuleFree(r);
+                    memmove(&g_rules[j], &g_rules[j + 1], (g_nrules - j - 1) * sizeof(Rule));
+                    g_nrules--;
+                } else {
+                    j++;
+                }
+            }
+            free(exe);
+        }
+    }
+    free(b);
+    CloseServiceHandle(scm);
+}
+
+/* 这个软件现在是不是还在用：有窗口开着，或者同一个软件的另一条规则的主程序还在运行 */
+static BOOL SoftwareInUse(const Rule *r, PInfo *P, int n)
+{
+    WinCtx wc;
+    int i;
+    for (i = 0; i < g_nrules; i++)
+        if (&g_rules[i] != r && SameDir(g_rules[i].dir, r->dir) && RuleMainRunning(&g_rules[i], P, n)) return TRUE;
+    wc.p = P;
+    wc.n = n;
+    for (i = 0; i < n; i++) P[i].win = FALSE;
+    EnumWindows(WinEnum, (LPARAM)&wc);
+    for (i = 0; i < n; i++)
+        if (P[i].win && InDir(&P[i], r->dir)) return TRUE;
+    return FALSE;
+}
+
 /* 每 2 秒检查一次 */
 static void Poll(void)
 {
@@ -1897,6 +1964,10 @@ static void Poll(void)
             if (!r->pending) r->pending = 1;
             r->passes = 0;
             LogLine(L"“%ls”的主程序 %ls 已退出，3 秒后清理残留进程", r->name, r->mainExe);
+        } else if (r->pending && GetTickCount() - r->pending >= 3000 && SoftwareInUse(r, P, n)) {
+            LogLine(L"“%ls”还有窗口开着（软件还在使用中），这次不清理", r->name);
+            r->pending = 0;
+            r->passes = 0;
         } else if (r->pending && GetTickCount() - r->pending >= 3000) {
             WCHAR names[300];
             int fail = 0, k;
@@ -3116,6 +3187,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int nShow)
     InitLog();
     EnableDebugPriv();
     LoadRules();
+    DropServiceRules();
 
     if (g_trayMode && g_nrules == 0) {
         /* 后台模式但没有需要监视的软件，直接退出 */
